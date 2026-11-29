@@ -1,20 +1,22 @@
 const Device = require('../models/Device');
 const Attribute = require('../models/Attribute');
 const Telemetry = require('../models/Telemetry');
-const DEVICE_ATTRIBUTE_FIELDS = [
-	'firmware_version',
-	'safe_min_temperature',
-	'safe_max_temperature',
-	'safe_min_humidity',
-	'safe_max_humidity',
-	'safe_min_soil_humidity',
-	'safe_max_soil_humidity',
-	'safe_min_water_level',
-	'safe_max_water_level',
-	'flow_rate_lpm',
-];
+const {
+	ATTRIBUTE_CONFIG_FIELDS,
+	pickAttributeUpdates,
+	validateAttributeCandidate,
+} = require('../services/attributeConfig');
 const { sendDeviceCommand } = require('../mqtt');
-const { checkWaterLevelForPump, onPumpState } = require('../services/watering');
+const { checkWaterLevelForPump } = require('../services/watering');
+const {
+	pauseSmartIrrigationForManualStop,
+	registerManualWaterCommand,
+	failRegisteredWaterCommand,
+} = require('../services/smartIrrigationCoordinator');
+const {
+	applyAttributeUpdates,
+	applyAutomationConfigTransition,
+} = require('../services/attributeUpdateService');
 
 const THRESHOLD_LIMITS = [
 	{
@@ -91,12 +93,14 @@ async function listDevices(req, res) {
 async function upsertDevice(req, res) {
 	const { id, name, type, assetId, ...attributes } = req.body;
 	if (!id) return res.status(400).json({ error: 'Thieu id (device_id dung trong MQTT topic)' });
-	const hasAttributes = DEVICE_ATTRIBUTE_FIELDS.some((field) => attributes[field] !== undefined);
+	const hasAttributes = ATTRIBUTE_CONFIG_FIELDS.some((field) => attributes[field] !== undefined);
 	if (hasAttributes && req.user?.role !== 'admin') {
 		return res.status(403).json({ error: 'Chỉ Quản trị viên (Admin) mới được cấu hình ngưỡng thiết bị' });
 	}
 	const validationError = validateThresholdAttributes(attributes);
 	if (validationError) return res.status(400).json({ error: validationError });
+	const attributeValidation = await validateAttributeUpdate(id, attributes);
+	if (attributeValidation.error) return res.status(400).json({ error: attributeValidation.error });
 
 	if (name !== undefined && (typeof name !== 'string' || !name.trim())) return res.status(400).json({ error: 'name khong duoc de trong' });
 	const device = await Device.findByIdAndUpdate(
@@ -104,27 +108,34 @@ async function upsertDevice(req, res) {
 		{ $set: { name: name?.trim() || id, ...(type !== undefined && { type }), ...(assetId !== undefined && { assetId: assetId || null }) } },
 		{ upsert: true, new: true, runValidators: true }
 	);
-	await updateDeviceAttributes(device._id, attributes);
+	await updateDeviceAttributes(device._id, attributeValidation.updates);
 	res.status(201).json(device);
 }
 
 async function updateDeviceAttributes(deviceId, values) {
-	const updates = {};
-	for (const field of DEVICE_ATTRIBUTE_FIELDS) {
-		if (values[field] !== undefined) updates[field] = values[field] === '' ? null : values[field];
-	}
-	if (!Object.keys(updates).length) return;
-	await Attribute.findOneAndUpdate({ deviceId }, { $set: updates }, { upsert: true, new: true, runValidators: true });
+	return applyAttributeUpdates(deviceId, values);
+}
+
+async function validateAttributeUpdate(deviceId, values) {
+	const updates = pickAttributeUpdates(values);
+	if (!Object.keys(updates).length) return { updates, error: null };
+	const existing = await Attribute.findOne({ deviceId });
+	return {
+		updates,
+		error: validateAttributeCandidate(existing, deviceId, updates),
+	};
 }
 
 async function updateDevice(req, res) {
 	const { name, type, assetId, ...attributes } = req.body;
-	const hasAttributes = DEVICE_ATTRIBUTE_FIELDS.some((field) => attributes[field] !== undefined);
+	const hasAttributes = ATTRIBUTE_CONFIG_FIELDS.some((field) => attributes[field] !== undefined);
 	if (hasAttributes && req.user?.role !== 'admin') {
 		return res.status(403).json({ error: 'Chỉ Quản trị viên (Admin) mới được cấu hình ngưỡng thiết bị' });
 	}
 	const validationError = validateThresholdAttributes(attributes);
 	if (validationError) return res.status(400).json({ error: validationError });
+	const attributeValidation = await validateAttributeUpdate(req.params.id, attributes);
+	if (attributeValidation.error) return res.status(400).json({ error: attributeValidation.error });
 
 	const updates = {};
 	if (name !== undefined) {
@@ -135,7 +146,7 @@ async function updateDevice(req, res) {
 	if (assetId !== undefined) updates.assetId = assetId || null;
 	const device = await Device.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true, runValidators: true });
 	if (!device) return res.status(404).json({ error: 'Khong tim thay thiet bi' });
-	await updateDeviceAttributes(device._id, attributes);
+	await updateDeviceAttributes(device._id, attributeValidation.updates);
 	res.json(device);
 }
 
@@ -175,6 +186,12 @@ async function sendCommand(req, res) {
 	const device = await Device.findById(req.params.id);
 	if (!device) return res.status(404).json({ error: 'Khong tim thay thiet bi' });
 	if (!device.online) return res.status(409).json({ error: 'Thiet bi dang offline, khong gui lenh' });
+	if (action === 'WATER' && device.weatherPendingCommandState && !device.weatherPendingDecisionId) {
+		return res.status(409).json({
+			error: 'Dang co lenh dieu khien may bom cho ACK',
+			code: 'COMMAND_PENDING',
+		});
+	}
 	if (action === 'WATER' && state === 'ON') {
 		const check = await checkWaterLevelForPump(device._id);
 		if (!check.allowed) {
@@ -186,21 +203,37 @@ async function sendCommand(req, res) {
 			});
 		}
 	}
-	await sendDeviceCommand(device._id, action, state);
-
-	let pumpInfo = null;
+	if (action === 'WATER' && state === 'OFF') {
+		await pauseSmartIrrigationForManualStop(device._id);
+	}
 	if (action === 'WATER') {
-		pumpInfo = await onPumpState(device._id, state);
+		try {
+			await registerManualWaterCommand(device._id, state);
+		} catch (error) {
+			if (error.code === 'COMMAND_PENDING') {
+				return res.status(409).json({ error: error.message, code: error.code });
+			}
+			throw error;
+		}
+	}
+	try {
+		await sendDeviceCommand(device._id, action, state);
+	} catch (error) {
+		if (action === 'WATER') {
+			await failRegisteredWaterCommand(device._id, state);
+		}
+		throw error;
 	}
 
 	res.status(202).json({
 		sent: true,
+		acknowledged: false,
 		deviceId: device._id,
 		assetId: device.assetId,
 		action,
 		state,
-		pumpState: pumpInfo?.pumpState ?? device.pumpState,
-		pumpStartedAt: pumpInfo?.pumpStartedAt ?? device.pumpStartedAt ?? null,
+		pumpState: device.pumpState,
+		pumpStartedAt: device.pumpStartedAt ?? null,
 	});
 }
 
@@ -212,7 +245,9 @@ async function updateAttributes(req, res) {
 	if (validationError) return res.status(400).json({ error: validationError });
 
 	const deviceId = req.params.id;
-	await updateDeviceAttributes(deviceId, req.body);
+	const attributeValidation = await validateAttributeUpdate(deviceId, req.body);
+	if (attributeValidation.error) return res.status(400).json({ error: attributeValidation.error });
+	await updateDeviceAttributes(deviceId, attributeValidation.updates);
 	const attr = await Attribute.findOne({ deviceId });
 	res.json(attr);
 }
@@ -224,25 +259,41 @@ async function updateAllAttributes(req, res) {
 	const validationError = validateThresholdAttributes(req.body);
 	if (validationError) return res.status(400).json({ error: validationError });
 
-	const updates = {};
-	for (const field of DEVICE_ATTRIBUTE_FIELDS) {
-		if (req.body[field] !== undefined) updates[field] = req.body[field] === '' ? null : req.body[field];
-	}
+	const updates = pickAttributeUpdates(req.body);
 	if (!Object.keys(updates).length) {
 		return res.status(400).json({ error: 'Không có dữ liệu thuộc tính cần cập nhật' });
 	}
 
-	// 1. Cập nhật tất cả các bản ghi Attribute hiện có
+	// Validate cấu hình hoàn chỉnh của từng thiết bị trước khi ghi hàng loạt.
+	const [existingAttributes, devices] = await Promise.all([
+		Attribute.find(),
+		Device.find().select('_id'),
+	]);
+	const configuredDeviceIds = new Set();
+	for (const existing of existingAttributes) {
+		const deviceId = String(existing.deviceId);
+		configuredDeviceIds.add(deviceId);
+		const error = validateAttributeCandidate(existing, deviceId, updates);
+		if (error) return res.status(400).json({ error: `${deviceId}: ${error}` });
+	}
+	for (const device of devices) {
+		const deviceId = String(device._id);
+		if (configuredDeviceIds.has(deviceId)) continue;
+		const error = validateAttributeCandidate(null, deviceId, updates);
+		if (error) return res.status(400).json({ error: `${deviceId}: ${error}` });
+	}
+
+	// 1. Chỉ $set các trường có trong request, không ghi đè cấu hình khác.
 	await Attribute.updateMany({}, { $set: updates }, { runValidators: true });
 
 	// 2. Đảm bảo tất cả các thiết bị đều có Attribute được upsert
-	const devices = await Device.find().select('_id');
 	for (const dev of devices) {
 		await Attribute.findOneAndUpdate(
 			{ deviceId: dev._id },
 			{ $set: updates },
 			{ upsert: true, new: true, runValidators: true }
 		);
+		await applyAutomationConfigTransition(dev._id, updates);
 	}
 
 	const updatedAttributes = await Attribute.find();

@@ -1,32 +1,55 @@
 {
   "version": 1,
-  "author": "Anonymous maker",
+  "author": "Smart Irrigation Team",
   "editor": "wokwi",
   "parts": [
-    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": -4.76, "attrs": {} },
-    { "type": "wokwi-dht22", "id": "dht1", "top": -182.1, "left": 119.4, "attrs": {} },
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-dht22",
+      "id": "dht1",
+      "top": -190,
+      "left": 220,
+      "attrs": { "temperature": "28", "humidity": "65" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "soilPot",
+      "top": -190,
+      "left": -250,
+      "attrs": { "value": "512" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "waterPot",
+      "top": 105,
+      "left": -250,
+      "attrs": { "value": "768" }
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay1",
+      "top": 195,
+      "left": 230,
+      "attrs": { "transistor": "pnp" }
+    },
     {
       "type": "wokwi-led",
-      "id": "led_yellow",
-      "top": 178.8,
-      "left": -63.4,
-      "attrs": { "color": "yellow" }
+      "id": "pumpLed",
+      "top": 105,
+      "left": 455,
+      "attrs": { "color": "red", "label": "Pump" }
     },
     {
       "type": "wokwi-resistor",
-      "id": "r1",
-      "top": 214.6,
-      "left": -106.45,
-      "rotate": 270,
-      "attrs": { "value": "220" }
-    },
-    { "type": "wokwi-led", "id": "led1", "top": 54, "left": 397.4, "attrs": { "color": "red" } },
-    { "type": "wokwi-relay-module", "id": "relay1", "top": 211.4, "left": 230.4, "attrs": {} },
-    {
-      "type": "wokwi-resistor",
-      "id": "r2",
-      "top": 129.6,
-      "left": 383.45,
+      "id": "pumpResistor",
+      "top": 180,
+      "left": 446,
       "rotate": 90,
       "attrs": { "value": "220" }
     }
@@ -34,19 +57,21 @@
   "connections": [
     [ "esp:TX", "$serialMonitor:RX", "", [] ],
     [ "esp:RX", "$serialMonitor:TX", "", [] ],
-    [ "esp:3V3", "dht1:VCC", "red", [ "h-43.01", "v-57.6", "h158.36", "h19.2" ] ],
-    [ "esp:4", "dht1:SDA", "green", [ "h48", "v-76.8", "h-0.1" ] ],
-    [ "esp:GND.2", "dht1:GND", "black", [ "h43.24", "h196.76" ] ],
-    [ "esp:GND.1", "r1:2", "black", [ "h-76.65", "v37.2" ] ],
-    [ "r1:1", "led_yellow:C", "green", [ "v0.3", "h103.8" ] ],
-    [ "esp:2", "led_yellow:A", "green", [ "h28.8", "v96", "h-201.6" ] ],
-    [ "esp:5", "relay1:IN", "green", [ "h105.6", "v134.6" ] ],
-    [ "esp:GND.3", "relay1:GND", "black", [ "h86.4", "v154" ] ],
-    [ "esp:5V", "relay1:VCC", "red", [ "h-9.45", "v28.8" ] ],
-    [ "esp:3V3", "relay1:COM", "red", [ "h-19.05", "v-38.4", "h393.6", "v251" ] ],
-    [ "relay1:NO", "led1:A", "green", [ "h0" ] ],
-    [ "led1:C", "r2:1", "green", [ "v0" ] ],
-    [ "r2:2", "esp:GND.2", "black", [ "v27.6", "h-163.2", "v-163.2" ] ]
+    [ "esp:3V3", "dht1:VCC", "red", [ "h75", "v-115", "h65" ] ],
+    [ "esp:4", "dht1:SDA", "green", [ "h85", "v-80", "h55" ] ],
+    [ "esp:GND.2", "dht1:GND", "black", [ "h105", "v-50", "h35" ] ],
+    [ "esp:3V3", "soilPot:VCC", "red", [ "h-75", "v-120", "h-85" ] ],
+    [ "esp:32", "soilPot:SIG", "green", [ "h-95", "v-75", "h-65" ] ],
+    [ "esp:GND.1", "soilPot:GND", "black", [ "h-115", "v-35", "h-45" ] ],
+    [ "esp:3V3", "waterPot:VCC", "red", [ "h-65", "v105", "h-95" ] ],
+    [ "esp:35", "waterPot:SIG", "blue", [ "h-85", "v70", "h-75" ] ],
+    [ "esp:GND.1", "waterPot:GND", "black", [ "h-105", "v35", "h-55" ] ],
+    [ "esp:5", "relay1:IN", "green", [ "h105", "v125", "h45" ] ],
+    [ "esp:5V", "relay1:VCC", "red", [ "h90", "v165", "h60" ] ],
+    [ "esp:GND.3", "relay1:GND", "black", [ "h70", "v205", "h80" ] ],
+    [ "esp:2", "pumpLed:A", "orange", [ "h175", "v-15", "h100" ] ],
+    [ "pumpLed:C", "pumpResistor:1", "green", [ "v20" ] ],
+    [ "pumpResistor:2", "esp:GND.2", "black", [ "v55", "h-245", "v-85" ] ]
   ],
   "dependencies": {}
 }

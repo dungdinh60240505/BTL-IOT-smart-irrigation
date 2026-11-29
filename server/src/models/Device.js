@@ -13,6 +13,34 @@ const deviceSchema = new Schema(
     pumpState: { type: String, enum: ['ON', 'OFF'], default: 'OFF' },
     pumpStartedAt: { type: Date, default: null },
     lastAutoOffAt: { type: Date, default: null },
+    // Trạng thái được lưu trong MongoDB để có thể khôi phục sau khi Backend restart.
+    weatherIrrigationState: {
+      type: String,
+      enum: ['IDLE', 'DEFERRED', 'WATERING', 'COOLDOWN', 'ERROR'],
+      default: 'IDLE',
+      index: true,
+    },
+    weatherDeferStartedAt: { type: Date, default: null },
+    weatherWateringStartedAt: { type: Date, default: null },
+    weatherCooldownUntil: { type: Date, default: null },
+    weatherAutomationPaused: { type: Boolean, default: false },
+    weatherPendingCommandState: { type: String, enum: ['ON', 'OFF'], default: null },
+    weatherPendingDecisionId: { type: Schema.Types.ObjectId, ref: 'IrrigationDecision', default: null },
+    weatherPendingCommandSentAt: { type: Date, default: null },
+    weatherPendingCommandExpiresAt: { type: Date, default: null },
+    weatherPendingSessionState: {
+      type: String,
+      enum: ['IDLE', 'DEFERRED', 'WATERING', 'COOLDOWN', 'ERROR'],
+      default: null,
+    },
+    weatherPendingCooldownUntil: { type: Date, default: null },
+    weatherSafetyOffRequired: { type: Boolean, default: false },
+    weatherStateUpdatedAt: { type: Date, default: null },
+    weatherLastDecisionId: {
+      type: Schema.Types.ObjectId,
+      ref: 'IrrigationDecision',
+      default: null,
+    },
   },
   { timestamps: true, toJSON: { virtuals: true } }
 );

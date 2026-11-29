@@ -7,6 +7,7 @@ const { initWs } = require('./ws');
 const { initMqtt } = require('./mqtt');
 const { backfillPumpStartedAt } = require('./services/watering');
 const { initDevicePresence } = require('./services/presence');
+const { reconcileExpiredPendingCommands } = require('./services/smartIrrigationCoordinator');
 
 async function main() {
   if (!config.jwtSecret || config.jwtSecret.length < 32 || config.jwtSecret === 'replace-with-a-long-random-secret') {
@@ -21,6 +22,7 @@ async function main() {
   await User.init();
   await User.initAdmin();
   await backfillPumpStartedAt();
+  await reconcileExpiredPendingCommands();
 
   const server = http.createServer(app);
   initWs(server);

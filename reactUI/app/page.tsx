@@ -75,6 +75,7 @@ import {
   type RawTelemetry,
   type StationLayout,
 } from '@/components/dashboard/greenhouse-3d-types'
+import WeatherIrrigation from '@/components/dashboard/weather-irrigation'
 
 const Greenhouse3D = dynamic(
   () => import('@/components/dashboard/greenhouse-3d'),
@@ -2087,6 +2088,10 @@ export default function Page() {
   const [pumpStatesByDevice, setPumpStatesByDevice] = useState<
     Record<string, boolean>
   >({})
+  const [pendingPumpCommands, setPendingPumpCommands] = useState<
+    Record<string, 'ON' | 'OFF'>
+  >({})
+  const pendingPumpCommandsRef = useRef<Record<string, 'ON' | 'OFF'>>({})
   const [wateringEvents, setWateringEvents] = useState<WateringEventItem[]>([])
   const [assets, setAssets] = useState<AssetItem[]>([])
   const [telemetryLogs, setTelemetryLogs] = useState<any[]>([])
@@ -2862,6 +2867,12 @@ export default function Page() {
                   : d,
               ),
             )
+            if (pendingPumpCommandsRef.current[msg.deviceId]) {
+              const next = { ...pendingPumpCommandsRef.current }
+              delete next[msg.deviceId]
+              pendingPumpCommandsRef.current = next
+              setPendingPumpCommands(next)
+            }
 
             const currentAssetId = selectedDashboardAssetIdRef.current
             const devList = devicesRef.current
@@ -2968,94 +2979,37 @@ export default function Page() {
     const currentAssetId = selectedDashboardAssetIdRef.current
     const matchedDev = findDeviceOfAsset(currentAssetId)
     const targetDevId = matchedDev ? matchedDev._id : (devList.length > 0 ? devList[0]._id : '')
-    const prevStartedAt = targetDevId
-      ? (pumpStartedAtByDevice[targetDevId] ?? matchedDev?.pumpStartedAt ?? null)
-      : null
-    const optimisticStartedAt = checked ? new Date().toISOString() : null
-
-    setPumpOn(checked)
     if (targetDevId) {
-      setPumpStatesByDevice((prev) => ({
-        ...prev,
-        [targetDevId]: checked,
-      }))
-      setPumpStartedAtByDevice((prev) => ({
-        ...prev,
-        [targetDevId]: optimisticStartedAt,
-      }))
-      setDevices((prev) =>
-        prev.map((d) =>
-          d._id === targetDevId
-            ? {
-                ...d,
-                pumpState: checked ? 'ON' : 'OFF',
-                pumpStartedAt: optimisticStartedAt,
-              }
-            : d,
-        ),
-      )
-    }
-
-    if (targetDevId) {
+      if (pendingPumpCommandsRef.current[targetDevId]) return
+      const requestedState: 'ON' | 'OFF' = checked ? 'ON' : 'OFF'
+      const nextPending = { ...pendingPumpCommandsRef.current, [targetDevId]: requestedState }
+      pendingPumpCommandsRef.current = nextPending
+      setPendingPumpCommands(nextPending)
       try {
-        const res = await apiRequest<{
+        await apiRequest<{
+          acknowledged?: boolean
           pumpState?: 'ON' | 'OFF'
           pumpStartedAt?: string | null
         }>(`/api/devices/${targetDevId}/command`, {
           method: 'POST',
-          body: JSON.stringify({ action: 'WATER', state: checked ? 'ON' : 'OFF' }),
+          body: JSON.stringify({ action: 'WATER', state: requestedState }),
         })
-
-        const confirmedStartedAt = checked
-          ? (res?.pumpStartedAt ?? optimisticStartedAt)
-          : null
-
-        setPumpStartedAtByDevice((prev) => ({
-          ...prev,
-          [targetDevId]: confirmedStartedAt,
-        }))
-        setDevices((prev) =>
-          prev.map((d) =>
-            d._id === targetDevId
-              ? {
-                  ...d,
-                  pumpState: checked ? 'ON' : 'OFF',
-                  pumpStartedAt: confirmedStartedAt,
-                }
-              : d,
-          ),
-        )
-
-        await refreshWateringHistory()
-        if (!checked) {
-          setTimeout(() => refreshWateringHistory(), 800)
-        }
+        // HTTP 202 chỉ xác nhận đã publish; trạng thái chỉ đổi khi thiết bị
+        // phản hồi pump_state và WebSocket phát PUMP_STATE.
+        window.setTimeout(() => {
+          if (pendingPumpCommandsRef.current[targetDevId] !== requestedState) return
+          const next = { ...pendingPumpCommandsRef.current }
+          delete next[targetDevId]
+          pendingPumpCommandsRef.current = next
+          setPendingPumpCommands(next)
+        }, 16_000)
       } catch (err: any) {
         console.error('Lỗi gửi lệnh bơm:', err)
         window.alert(err?.message || 'Không gửi được lệnh điều khiển máy bơm')
-        // Rollback nếu gửi lệnh lỗi
-        setPumpOn(!checked)
-        if (targetDevId) {
-          setPumpStatesByDevice((prev) => ({
-            ...prev,
-            [targetDevId]: !checked,
-          }))
-          setPumpStartedAtByDevice((prev) => ({
-            ...prev,
-            [targetDevId]: prevStartedAt,
-          }))
-          setDevices((prev) =>
-            prev.map((d) =>
-              d._id === targetDevId
-                ? {
-                    ...d,
-                    pumpState: !checked ? 'ON' : 'OFF',
-                    pumpStartedAt: prevStartedAt,
-                  }
-                : d,
-            ),
-          )
-        }
+        const next = { ...pendingPumpCommandsRef.current }
+        delete next[targetDevId]
+        pendingPumpCommandsRef.current = next
+        setPendingPumpCommands(next)
       }
     }
   }
@@ -3564,7 +3518,9 @@ export default function Page() {
                           'Đang ghi nhận thời điểm bắt đầu...'
                         )
                       ) : (
-                        'Gửi lệnh điều khiển bật/tắt thiết bị'
+                        pendingPumpCommands[selectedDashboardDevice?._id ?? '']
+                          ? `Đã gửi lệnh ${pendingPumpCommands[selectedDashboardDevice?._id ?? '']}, đang chờ thiết bị xác nhận...`
+                          : 'Gửi lệnh điều khiển bật/tắt thiết bị'
                       )}
                       {user && user.turnOnPump === false && (
                         <span className="mt-1 block text-rose-600 font-medium">
@@ -3576,12 +3532,23 @@ export default function Page() {
                   </div>
                   <Switch
                     checked={pumpOn}
+                    disabled={Boolean(pendingPumpCommands[selectedDashboardDevice?._id ?? ''])}
                     onCheckedChange={(checked) => void handleTogglePump(checked)}
                     aria-label="Toggle water pump"
                     className="scale-125 data-[state=checked]:bg-emerald-600 ml-2"
                   />
                 </div>
               </div>
+
+              <WeatherIrrigation
+                deviceId={selectedDashboardDevice?._id ?? null}
+                deviceName={selectedDashboardDevice?.name ?? null}
+                deviceType={selectedDashboardDevice?.type ?? null}
+                deviceOnline={Boolean(selectedDashboardDevice?.online)}
+                confirmedPumpState={pumpOn ? 'ON' : 'OFF'}
+                pendingPumpCommand={pendingPumpCommands[selectedDashboardDevice?._id ?? ''] ?? null}
+                isAdmin={user?.role === 'admin'}
+              />
 
               <Greenhouse3D
                 assets={assets}

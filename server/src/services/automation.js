@@ -2,7 +2,10 @@ const Device = require('../models/Device');
 const Attribute = require('../models/Attribute');
 const Notification = require('../models/Notification');
 const { sendWaterCommand } = require('./mqttPublisher');
-const { onPumpState } = require('./watering');
+const {
+  registerSafetyWaterCommand,
+  failRegisteredWaterCommand,
+} = require('./smartIrrigationCoordinator');
 
 const DEFAULT_THRESHOLDS = {
   tempMin: 18,
@@ -208,8 +211,13 @@ async function evaluateTelemetry(deviceId, values) {
   if ((soilTooWet || waterTooLow) && await shouldAutoOff(device)) {
     if (waterTooLow) console.warn(`[automation] muc nuoc ${water}% < ${thresholds.waterMin}%, tat bom ${device._id}`);
     try {
-      await sendWaterCommand(device._id, 'OFF');
-      await onPumpState(device._id, 'OFF');
+      await registerSafetyWaterCommand(device._id, 'OFF');
+      try {
+        await sendWaterCommand(device._id, 'OFF');
+      } catch (error) {
+        await failRegisteredWaterCommand(device._id, 'OFF');
+        throw error;
+      }
       await Device.updateOne(
         { _id: device._id },
         { $set: { lastAutoOffAt: new Date() } }
