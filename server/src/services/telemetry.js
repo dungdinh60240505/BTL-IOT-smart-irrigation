@@ -5,6 +5,10 @@ const { broadcast } = require('../ws');
 const { onPumpState } = require('./watering');
 const { evaluateTelemetry } = require('./automation');
 const { markDeviceSeen } = require('./presence');
+const {
+  queueSmartIrrigationEvaluation,
+  acknowledgeSmartPumpState,
+} = require('./smartIrrigationCoordinator');
 
 const RANGES = {
   temperature: [-10, 60],
@@ -15,6 +19,7 @@ const RANGES = {
 const OPTIONAL_RANGES = {
   water_level: [0, 100],
 };
+const pumpStateQueues = new Map();
 
 function normalizeTelemetryPayload(payload) {
   if (!payload || typeof payload !== 'object') return null;
@@ -82,6 +87,8 @@ async function handleTelemetry(deviceId, payload) {
   }
 
   broadcast(deviceId, 'TELEMETRY', { timestamp: doc.timestamp, ...values });
+  // Không await: lưu/hiển thị telemetry không bị chặn bởi Open-Meteo hoặc quyết định tưới.
+  queueSmartIrrigationEvaluation(deviceId);
 }
 
 const ATTRIBUTE_FIELDS = [
@@ -109,11 +116,27 @@ async function handleAttributes(deviceId, payload) {
 
   // Thiet bi bao trang thai bom thuc te sau khi thuc thi lenh.
   if (payload.pump_state === 'ON' || payload.pump_state === 'OFF') {
-    await onPumpState(deviceId, payload.pump_state);
+    await enqueuePumpState(deviceId, payload.pump_state);
   }
   if (payload.led_state === 'ON' || payload.led_state === 'OFF') {
     broadcast(deviceId, 'LED_STATE', { state: payload.led_state });
   }
 }
 
-module.exports = { handleTelemetry, handleAttributes, validateTelemetry };
+function enqueuePumpState(deviceId, state) {
+  const key = String(deviceId);
+  const previous = pumpStateQueues.get(key) || Promise.resolve();
+  const current = previous
+    .catch(() => {})
+    .then(async () => {
+      await onPumpState(key, state);
+      return acknowledgeSmartPumpState(key, state);
+    })
+    .finally(() => {
+      if (pumpStateQueues.get(key) === current) pumpStateQueues.delete(key);
+    });
+  pumpStateQueues.set(key, current);
+  return current;
+}
+
+module.exports = { handleTelemetry, handleAttributes, validateTelemetry, enqueuePumpState };
