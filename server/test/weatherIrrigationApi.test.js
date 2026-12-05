@@ -84,9 +84,45 @@ test('GET weather-config trả default trong bộ nhớ và không tạo Attribu
   await createWeatherIrrigationController(harness.deps)
     .getWeatherConfig({ params: { id: 'esp32_test' } }, res);
   assert.equal(res.statusCode, 200);
+  assert.equal(res.body.mode, 'MANUAL');
+  assert.equal(res.body.config.mode, 'MANUAL');
   assert.equal(res.body.config.weather_irrigation_enabled, false);
   assert.equal(res.body.config.latitude, 21.0278);
   assert.equal(writes, 0);
+});
+
+test('PUT weather-config hỗ trợ mode = MANUAL | AUTO_WEATHER và từ chối khi mâu thuẫn', async () => {
+  let captured;
+  const harness = baseDependencies({
+    applyConfigUpdate: async (_deviceId, updates) => {
+      captured = updates;
+      return Object.assign(harness.attributes, updates);
+    },
+  });
+  const controller = createWeatherIrrigationController(harness.deps);
+  let res = response();
+  await controller.updateWeatherConfig({
+    params: { id: 'esp32_test' },
+    body: { mode: 'AUTO_WEATHER' },
+  }, res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(captured, { weather_irrigation_enabled: true });
+  assert.equal(res.body.mode, 'AUTO_WEATHER');
+  assert.equal(res.body.config.mode, 'AUTO_WEATHER');
+
+  res = response();
+  await controller.updateWeatherConfig({
+    params: { id: 'esp32_test' },
+    body: { mode: 'AUTO_WEATHER', weather_irrigation_enabled: false },
+  }, res);
+  assert.equal(res.statusCode, 400);
+
+  res = response();
+  await controller.updateWeatherConfig({
+    params: { id: 'esp32_test' },
+    body: { mode: 'INVALID_MODE' },
+  }, res);
+  assert.equal(res.statusCode, 400);
 });
 
 test('PUT weather-config chỉ $set trường cho phép, validate quan hệ và resume rõ ràng', async () => {

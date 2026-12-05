@@ -177,4 +177,25 @@ test('Device luu trang thai tuoi thoi tiet de khoi phuc sau restart', () => {
   assert.equal(coolingDevice.weatherIrrigationState, 'COOLDOWN');
   assert.equal(coolingDevice.weatherCooldownUntil.getTime(), cooldownUntil.getTime());
   assert.equal(coolingDevice.validateSync(), undefined);
+
+  const faultDevice = new Device({
+    _id: 'esp32_fault',
+    name: 'Fault Device',
+    weatherIrrigationState: 'FAULT',
+    weatherPendingRetryCount: 3,
+    weatherPendingCommandSource: 'AUTO_WEATHER',
+  });
+  assert.equal(faultDevice.weatherIrrigationState, 'FAULT');
+  assert.equal(faultDevice.weatherPendingRetryCount, 3);
+  assert.equal(faultDevice.validateSync(), undefined);
+
+  const Notification = require('../src/models/Notification');
+  const faultAlert = new Notification({
+    deviceId: 'esp32_fault',
+    type: 'PUMP_COMMAND_FAULT',
+    severity: 'critical',
+    message: 'Khong nhan duoc ACK',
+    source: 'smart-irrigation',
+  });
+  assert.equal(faultAlert.validateSync(), undefined);
 });

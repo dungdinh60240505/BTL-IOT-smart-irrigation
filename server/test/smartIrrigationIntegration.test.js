@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Device = require('../src/models/Device');
+const Attribute = require('../src/models/Attribute');
+const Notification = require('../src/models/Notification');
 const IrrigationDecision = require('../src/models/IrrigationDecision');
 const {
   createSmartIrrigationCoordinator,
@@ -20,13 +22,15 @@ function createHarness(overrides = {}) {
   let sequence = 0;
   const decisions = [];
   const published = [];
+  const faults = [];
+  const resolvedFaults = [];
   const device = {
     _id: 'esp32_test', online: true, lastSeenAt: new Date(BASE_TIME), pumpState: 'OFF',
     weatherIrrigationState: 'IDLE', weatherAutomationPaused: false,
     weatherDeferStartedAt: null, weatherWateringStartedAt: null, weatherCooldownUntil: null,
-    weatherPendingCommandState: null, weatherPendingDecisionId: null,
-    weatherPendingCommandSentAt: null, weatherPendingCommandExpiresAt: null,
-    weatherPendingSessionState: null, weatherPendingCooldownUntil: null,
+    weatherPendingCommandState: null, weatherPendingCommandSource: null, weatherPendingRetryCount: 0,
+    weatherPendingDecisionId: null, weatherPendingCommandSentAt: null, weatherPendingCommandExpiresAt: null,
+    weatherPendingSessionState: null, weatherPendingCooldownUntil: null, weatherSafetyOffRequired: false,
   };
   const attributes = {
     weather_irrigation_enabled: true, latitude: 21.0278, longitude: 105.8342,
@@ -76,12 +80,14 @@ function createHarness(overrides = {}) {
       Object.assign(device, update.$set);
       return device;
     },
+    notifyFault: async (dev, info) => faults.push({ deviceId: String(dev?._id || dev), ...info }),
+    resolveFaultNotification: async (deviceId, resolvedAt) => resolvedFaults.push({ deviceId, resolvedAt }),
     scheduleTimeout: () => null,
     ...overrides,
   };
   return {
     coordinator: createSmartIrrigationCoordinator(deps),
-    device, attributes, telemetry, forecast, decisions, published,
+    device, attributes, telemetry, forecast, decisions, published, faults, resolvedFaults,
     setNow(value) { now = new Date(value); },
   };
 }
@@ -96,6 +102,7 @@ test('publish ON chỉ tạo trạng thái SENT; pumpState và lịch sử thự
   assert.equal(harness.device.pumpState, 'OFF');
   assert.equal(harness.device.weatherIrrigationState, 'IDLE');
   assert.equal(harness.device.weatherPendingCommandState, 'ON');
+  assert.equal(harness.device.weatherPendingRetryCount, 0);
   assert.equal(harness.decisions[0].commandStatus, 'SENT');
   assert.equal(harness.decisions[0].action, 'WATER');
 
@@ -103,7 +110,7 @@ test('publish ON chỉ tạo trạng thái SENT; pumpState và lịch sử thự
   assert.equal(duplicate.skipped, 'COMMAND_PENDING');
   assert.equal(harness.published.length, 1);
 
-  harness.device.pumpState = 'ON'; // onPumpState cập nhật từ attributes trước khi coordinator ACK.
+  harness.device.pumpState = 'ON';
   const ack = await harness.coordinator.acknowledgePumpState('esp32_test', 'ON');
   assert.equal(ack.acknowledged, true);
   assert.equal(harness.decisions[0].commandStatus, 'ACKNOWLEDGED');
@@ -112,7 +119,7 @@ test('publish ON chỉ tạo trạng thái SENT; pumpState và lịch sử thự
   assert.ok(harness.device.weatherWateringStartedAt instanceof Date);
 });
 
-test('pending command sống qua restart; timeout ON chuyển FAILED và gửi một OFF bù', async () => {
+test('mất ACK sẽ retry tối đa 3 lần; quá 3 lần chuyển FAULT, tạo cảnh báo và gửi OFF bù', async () => {
   const harness = createHarness();
   await harness.coordinator.evaluate('esp32_test');
   const restartedCoordinator = createSmartIrrigationCoordinator({
@@ -124,20 +131,97 @@ test('pending command sống qua restart; timeout ON chuyển FAILED và gửi m
     createDecision: async (value) => value,
     updateDecision: async (id, update) => Object.assign(harness.decisions.find((item) => item._id === id), update.$set),
     updateDevice: async (_filter, update) => Object.assign(harness.device, update.$set),
+    notifyFault: async () => {},
+    resolveFaultNotification: async () => {},
   });
   assert.equal((await restartedCoordinator.evaluate('esp32_test')).skipped, 'COMMAND_PENDING');
 
+  // Lần retry 1 (t = +16s)
   harness.setNow('2026-11-28T08:00:16.000Z');
-  const timedOut = await harness.coordinator.evaluate('esp32_test');
-  assert.equal(timedOut.skipped, 'COMMAND_ACK_TIMEOUT');
+  const retry1 = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(retry1.skipped, 'COMMAND_RETRIED');
+  assert.equal(retry1.retryCount, 1);
+  assert.equal(harness.decisions[0].commandError, 'RETRY_1_OF_3');
+
+  // Lần retry 2 (t = +32s)
+  harness.setNow('2026-11-28T08:00:32.000Z');
+  const retry2 = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(retry2.skipped, 'COMMAND_RETRIED');
+  assert.equal(retry2.retryCount, 2);
+
+  // Lần retry 3 (t = +48s)
+  harness.setNow('2026-11-28T08:00:48.000Z');
+  const retry3 = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(retry3.skipped, 'COMMAND_RETRIED');
+  assert.equal(retry3.retryCount, 3);
+  assert.equal(harness.faults.length, 0);
+
+  // Hết 3 lần retry mà vẫn không có ACK (t = +64s) -> FAULT + cảnh báo + gửi OFF bù
+  harness.setNow('2026-11-28T08:01:04.000Z');
+  const faulted = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(faulted.skipped, 'COMMAND_ACK_TIMEOUT');
+  assert.equal(faulted.fault, true);
   assert.equal(harness.decisions[0].commandStatus, 'FAILED');
   assert.equal(harness.decisions[0].commandError, 'DEVICE_ACK_TIMEOUT');
-  assert.equal(harness.device.weatherIrrigationState, 'ERROR');
-  assert.deepEqual(harness.published.map((item) => item.state), ['ON', 'OFF']);
+  assert.equal(harness.device.weatherIrrigationState, 'FAULT');
+  assert.equal(harness.faults.length, 1);
+  assert.equal(harness.faults[0].commandState, 'ON');
+  assert.equal(harness.faults[0].retryCount, 3);
+  assert.deepEqual(harness.published.map((item) => item.state), ['ON', 'ON', 'ON', 'ON', 'OFF']);
   assert.equal((await harness.coordinator.evaluate('esp32_test')).skipped, 'COMMAND_PENDING');
 });
 
-test('weather disabled và manual pause không gọi API hoặc publisher', async () => {
+test('thiết bị phản hồi ACK thành công ở lần retry thứ 2 vẫn xác nhận bình thường', async () => {
+  const harness = createHarness();
+  await harness.coordinator.evaluate('esp32_test');
+
+  harness.setNow('2026-11-28T08:00:16.000Z');
+  await harness.coordinator.evaluate('esp32_test');
+  harness.setNow('2026-11-28T08:00:32.000Z');
+  await harness.coordinator.evaluate('esp32_test');
+  assert.equal(harness.device.weatherPendingRetryCount, 2);
+
+  harness.setNow('2026-11-28T08:00:35.000Z');
+  harness.device.pumpState = 'ON';
+  const ack = await harness.coordinator.acknowledgePumpState('esp32_test', 'ON');
+  assert.equal(ack.acknowledged, true);
+  assert.equal(harness.decisions[0].commandStatus, 'ACKNOWLEDGED');
+  assert.equal(harness.decisions[0].commandError, null);
+  assert.equal(harness.device.weatherIrrigationState, 'WATERING');
+  assert.equal(harness.faults.length, 0);
+});
+
+test('lệnh WATER OFF mất ACK cũng retry đủ 3 lần rồi khóa ở trạng thái FAULT kèm cảnh báo', async () => {
+  const harness = createHarness();
+  harness.device.pumpState = 'ON';
+  harness.device.weatherIrrigationState = 'WATERING';
+  harness.device.weatherWateringStartedAt = new Date(BASE_TIME.getTime() - 60000);
+
+  await harness.coordinator.evaluate('esp32_test');
+  assert.deepEqual(harness.published.map((i) => i.state), ['OFF']);
+
+  for (const sec of [16, 32, 48]) {
+    harness.setNow(new Date(BASE_TIME.getTime() + sec * 1000));
+    const res = await harness.coordinator.evaluate('esp32_test');
+    assert.equal(res.skipped, 'COMMAND_RETRIED');
+  }
+  harness.setNow(new Date(BASE_TIME.getTime() + 64000));
+  const finalRes = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(finalRes.fault, true);
+  assert.equal(harness.device.weatherIrrigationState, 'FAULT');
+  assert.equal(harness.faults.length, 1);
+  assert.equal(harness.faults[0].commandState, 'OFF');
+  assert.deepEqual(harness.published.map((i) => i.state), ['OFF', 'OFF', 'OFF', 'OFF']);
+
+  // Sau khi chốt FAULT, telemetry mới không gửi lặp vô tận
+  harness.setNow(new Date(BASE_TIME.getTime() + 70000));
+  harness.telemetry.timestamp = new Date(BASE_TIME.getTime() + 70000);
+  const blocked = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(blocked.skipped, 'STATE_FAULT');
+  assert.equal(harness.published.length, 4);
+});
+
+test('mode = MANUAL (weather_irrigation_enabled = false) không gọi Weather API hoặc publisher', async () => {
   let weatherCalls = 0;
   const harness = createHarness({ getForecast: async () => { weatherCalls += 1; return {}; } });
   harness.attributes.weather_irrigation_enabled = false;
@@ -145,16 +229,9 @@ test('weather disabled và manual pause không gọi API hoặc publisher', asyn
   assert.equal(disabled.output.reasonCode, 'WEATHER_IRRIGATION_DISABLED');
   assert.equal(weatherCalls, 0);
   assert.equal(harness.published.length, 0);
-
-  harness.attributes.weather_irrigation_enabled = true;
-  harness.device.weatherAutomationPaused = true;
-  const paused = await harness.coordinator.evaluate('esp32_test');
-  assert.equal(paused.output.reasonCode, 'MANUAL_OVERRIDE_PAUSED');
-  assert.equal(weatherCalls, 0);
-  assert.equal(harness.published.length, 0);
 });
 
-test('DELAY được lưu một lần khi quyết định không đổi và giữ nguyên deferStartedAt', async () => {
+test('các nhánh DELAY (DEFER) và CONTINUE không đi vào bước chờ ACK', async () => {
   const harness = createHarness();
   harness.forecast.hourly[0].precipitationProbability = 70;
   harness.forecast.hourly[0].rain = 2;
@@ -162,6 +239,9 @@ test('DELAY được lưu một lần khi quyết định không đổi và gi�
   const first = await harness.coordinator.evaluate('esp32_test');
   const deferStartedAt = harness.device.weatherDeferStartedAt;
   assert.equal(first.output.action, 'DELAY');
+  assert.equal(first.commandSent, false);
+  assert.equal(harness.device.weatherPendingCommandState, null);
+  assert.equal(harness.decisions[0].commandStatus, 'NOT_REQUIRED');
   assert.equal(harness.decisions.length, 1);
 
   const second = await harness.coordinator.evaluate('esp32_test');
@@ -169,9 +249,18 @@ test('DELAY được lưu một lần khi quyết định không đổi và gi�
   assert.equal(harness.decisions.length, 1);
   assert.equal(harness.device.weatherDeferStartedAt.getTime(), deferStartedAt.getTime());
   assert.equal(harness.published.length, 0);
+
+  // CONTINUE trong phiên WATERING cũng không tạo pending ACK
+  harness.device.pumpState = 'ON';
+  harness.device.weatherIrrigationState = 'WATERING';
+  harness.device.weatherWateringStartedAt = new Date(BASE_TIME.getTime() - 10000);
+  const continuing = await harness.coordinator.evaluate('esp32_test');
+  assert.equal(continuing.output.action, 'CONTINUE');
+  assert.equal(continuing.commandSent, false);
+  assert.equal(harness.device.weatherPendingCommandState, null);
 });
 
-test('STOP tự động publish OFF nhưng chỉ chuyển phiên sau ACK', async () => {
+test('STOP tự động publish OFF nhưng chỉ chuyển phiên và xóa lỗi sau ACK', async () => {
   const harness = createHarness();
   harness.device.pumpState = 'ON';
   harness.device.weatherIrrigationState = 'WATERING';
@@ -185,6 +274,7 @@ test('STOP tự động publish OFF nhưng chỉ chuyển phiên sau ACK', async
   await harness.coordinator.acknowledgePumpState('esp32_test', 'OFF');
   assert.equal(harness.device.weatherIrrigationState, 'COOLDOWN');
   assert.equal(harness.decisions[0].commandStatus, 'ACKNOWLEDGED');
+  assert.equal(harness.resolvedFaults.length, 1);
 });
 
 test('Weather API lỗi dùng fallback nhưng vẫn kiểm tra telemetry mới nhất trước publish', async () => {
@@ -197,7 +287,7 @@ test('Weather API lỗi dùng fallback nhưng vẫn kiểm tra telemetry mới n
   assert.equal(harness.published.length, 0);
 });
 
-test('thiết bị mất kết nối không nhận lệnh và phiên được đánh dấu ERROR để đối soát', async () => {
+test('thiết bị mất kết nối giữa phiên không gửi lệnh vô ích, đánh dấu FAULT + cảnh báo và gửi OFF bù khi online lại', async () => {
   const harness = createHarness();
   harness.device.pumpState = 'ON';
   harness.device.weatherIrrigationState = 'WATERING';
@@ -208,8 +298,10 @@ test('thiết bị mất kết nối không nhận lệnh và phiên được đ
   assert.equal(output.commandSent, false);
   assert.equal(output.skipped, 'DEVICE_OFFLINE');
   assert.equal(harness.published.length, 0);
-  assert.equal(harness.device.weatherIrrigationState, 'ERROR');
+  assert.equal(harness.device.weatherIrrigationState, 'FAULT');
   assert.equal(harness.device.weatherSafetyOffRequired, true);
+  assert.equal(harness.faults.length, 1);
+  assert.equal(harness.faults[0].errorCode, 'DEVICE_OFFLINE_DURING_WATERING');
 
   harness.device.online = true;
   const reconnected = await harness.coordinator.evaluate('esp32_test');
@@ -217,53 +309,60 @@ test('thiết bị mất kết nối không nhận lệnh và phiên được đ
   assert.deepEqual(harness.published, [{ deviceId: 'esp32_test', state: 'OFF' }]);
 });
 
-test('manual OFF/ON đều giữ pause tự động và ghi pending chờ ACK', async () => {
+test('Phương án A: manual OFF/ON chuyển thẳng sang mode = MANUAL (weather_irrigation_enabled = false) và ghi pending chờ ACK', async () => {
   const originalFindById = Device.findById;
   const originalUpdateOne = Device.updateOne;
+  const originalAttrUpdate = Attribute.findOneAndUpdate;
   const originalDecisionUpdate = IrrigationDecision.updateOne;
   const stored = {
     _id: 'esp32_test', weatherPendingDecisionId: 'decision_old',
     weatherAutomationPaused: false, weatherIrrigationState: 'WATERING',
   };
+  const attrUpdates = [];
   const decisionUpdates = [];
   Device.findById = async () => stored;
   Device.updateOne = async (_filter, update) => Object.assign(stored, update.$set);
+  Attribute.findOneAndUpdate = async (_filter, update) => attrUpdates.push(update.$set);
   IrrigationDecision.updateOne = async (_filter, update) => decisionUpdates.push(update.$set);
   try {
     await pauseSmartIrrigationForManualStop('esp32_test');
-    assert.equal(stored.weatherAutomationPaused, true);
+    assert.equal(stored.weatherAutomationPaused, false);
     assert.equal(stored.weatherIrrigationState, 'IDLE');
     assert.equal(stored.weatherPendingCommandState, null);
+    assert.deepEqual(attrUpdates[0], { weather_irrigation_enabled: false });
     assert.equal(decisionUpdates[0].commandError, 'CANCELLED_BY_MANUAL_STOP');
 
     await registerManualWaterCommand('esp32_test', 'ON');
-    assert.equal(stored.weatherAutomationPaused, true);
+    assert.deepEqual(attrUpdates[1], { weather_irrigation_enabled: false });
     assert.equal(stored.weatherPendingCommandState, 'ON');
+    assert.equal(stored.weatherPendingCommandSource, 'MANUAL');
     assert.equal(stored.weatherPendingDecisionId, null);
     assert.ok(stored.weatherPendingCommandExpiresAt instanceof Date);
   } finally {
     Device.findById = originalFindById;
     Device.updateOne = originalUpdateOne;
+    Attribute.findOneAndUpdate = originalAttrUpdate;
     IrrigationDecision.updateOne = originalDecisionUpdate;
   }
 });
 
-test('safety OFF giữ nguyên manual pause và manual ACK không tạo mốc phiên tự động', async () => {
+test('safety OFF không đổi mode của thiết bị và manual ACK không tạo mốc phiên tự động', async () => {
   const originalFindById = Device.findById;
   const originalUpdateOne = Device.updateOne;
   const stored = {
-    _id: 'esp32_test', weatherAutomationPaused: true, weatherIrrigationState: 'IDLE',
+    _id: 'esp32_test', weatherIrrigationState: 'IDLE',
     weatherPendingCommandState: null, weatherPendingDecisionId: null,
   };
   Device.findById = async () => stored;
   Device.updateOne = async (_filter, update) => Object.assign(stored, update.$set);
   try {
     await registerSafetyWaterCommand('esp32_test', 'OFF');
-    assert.equal(stored.weatherAutomationPaused, true);
+    assert.equal(stored.weatherPendingCommandSource, 'SAFETY');
 
     const harness = createHarness();
-    harness.device.weatherAutomationPaused = true;
+    harness.attributes.weather_irrigation_enabled = false;
     harness.device.weatherPendingCommandState = 'ON';
+    harness.device.weatherPendingCommandSource = 'MANUAL';
     harness.device.weatherPendingDecisionId = null;
     harness.device.weatherPendingCommandExpiresAt = new Date(BASE_TIME.getTime() + 15000);
     harness.device.weatherPendingSessionState = 'IDLE';
@@ -278,24 +377,29 @@ test('safety OFF giữ nguyên manual pause và manual ACK không tạo mốc ph
   }
 });
 
-test('API manual reserve pending trước khi publish để không bỏ lỡ ACK nhanh', async () => {
+test('API manual chuyển mode về MANUAL, reserve pending trước khi publish và chặn gửi trùng', async () => {
   const mqtt = require('../src/mqtt');
   const controllerPath = require.resolve('../src/controllers/device');
   const originalSend = mqtt.sendDeviceCommand;
   const originalFindById = Device.findById;
   const originalUpdateOne = Device.updateOne;
+  const originalAttrUpdate = Attribute.findOneAndUpdate;
   const stored = {
     _id: 'esp32_test', online: true, assetId: null, pumpState: 'ON', pumpStartedAt: BASE_TIME,
-    weatherAutomationPaused: false, weatherIrrigationState: 'WATERING',
+    weatherIrrigationState: 'WATERING',
     weatherPendingCommandState: null, weatherPendingDecisionId: null,
   };
+  let attrDisabled = false;
   Device.findById = async () => stored;
   Device.updateOne = async (_filter, update) => Object.assign(stored, update.$set);
+  Attribute.findOneAndUpdate = async (_filter, update) => {
+    if (update.$set?.weather_irrigation_enabled === false) attrDisabled = true;
+  };
   let publishCalls = 0;
   mqtt.sendDeviceCommand = async () => {
     publishCalls += 1;
     assert.equal(stored.weatherPendingCommandState, 'OFF');
-    assert.equal(stored.weatherAutomationPaused, true);
+    assert.equal(attrDisabled, true);
   };
   delete require.cache[controllerPath];
   try {
@@ -310,6 +414,7 @@ test('API manual reserve pending trước khi publish để không bỏ lỡ ACK
     }, res);
     assert.equal(res.statusCode, 202);
     assert.equal(res.body.acknowledged, false);
+    assert.equal(res.body.mode, 'MANUAL');
     const duplicateRes = {
       statusCode: 200, body: null,
       status(code) { this.statusCode = code; return this; },
@@ -325,6 +430,7 @@ test('API manual reserve pending trước khi publish để không bỏ lỡ ACK
     mqtt.sendDeviceCommand = originalSend;
     Device.findById = originalFindById;
     Device.updateOne = originalUpdateOne;
+    Attribute.findOneAndUpdate = originalAttrUpdate;
     delete require.cache[controllerPath];
   }
 });
@@ -365,16 +471,17 @@ test('handleTelemetry không chờ Weather API/coordinator trước khi hoàn t�
   }
 });
 
-test('ACK muộn bị FAILED; ACK sai trạng thái và ACK trùng không xác nhận nhầm', async () => {
+test('ACK muộn khi đã hết retry bị FAILED + FAULT; ACK sai trạng thái và ACK trùng không xác nhận nhầm', async () => {
   const late = createHarness();
   await late.coordinator.evaluate('esp32_test');
+  late.device.weatherPendingRetryCount = 3;
   late.setNow('2026-11-28T08:00:16.000Z');
   late.device.pumpState = 'ON';
   const lateAck = await late.coordinator.acknowledgePumpState('esp32_test', 'ON');
   assert.equal(lateAck.acknowledged, false);
   assert.equal(lateAck.expired, true);
   assert.equal(late.decisions[0].commandStatus, 'FAILED');
-  assert.equal(late.device.weatherIrrigationState, 'ERROR');
+  assert.equal(late.device.weatherIrrigationState, 'FAULT');
   assert.deepEqual(late.published.map((item) => item.state), ['ON', 'OFF']);
   assert.equal(late.device.weatherPendingCommandState, 'OFF');
 
@@ -413,17 +520,20 @@ test('nhiều telemetry được coalesce, không chạy song song và luôn rer
   assert.equal(maxRunning, 1);
 });
 
-test('manual command trong lúc chờ Weather API chặn coordinator publish', async () => {
+test('chuyển về mode MANUAL trong lúc chờ Weather API chặn coordinator publish', async () => {
   let resolveWeather;
   const weatherGate = new Promise((resolve) => { resolveWeather = resolve; });
-  const harness = createHarness({ getForecast: () => weatherGate });
+  const harness = createHarness({
+    getForecast: () => {
+      harness.attributes.weather_irrigation_enabled = false;
+      return weatherGate;
+    },
+  });
   const evaluation = harness.coordinator.evaluate('esp32_test');
   await Promise.resolve();
-  harness.device.weatherAutomationPaused = true;
-  harness.device.weatherPendingCommandState = 'OFF';
   resolveWeather(harness.forecast);
   const output = await evaluation;
-  assert.equal(output.skipped, 'COMMAND_PENDING');
+  assert.equal(output.skipped, 'MODE_CHANGED_TO_MANUAL');
   assert.equal(harness.published.length, 0);
 });
 
@@ -476,18 +586,17 @@ test('tắt weather irrigation hủy auto pending và publish OFF bằng publish
   }
 });
 
-test('tắt weather irrigation không hủy pending thủ công nhưng khóa race auto reserve', async () => {
+test('tắt weather irrigation không hủy pending thủ công đang chờ ACK', async () => {
   const originalFindById = Device.findById;
   const originalUpdateOne = Device.updateOne;
   const stored = {
-    _id: 'esp32_manual', weatherIrrigationState: 'IDLE', weatherAutomationPaused: true,
-    weatherPendingCommandState: 'ON', weatherPendingDecisionId: null,
+    _id: 'esp32_manual', weatherIrrigationState: 'IDLE',
+    weatherPendingCommandState: 'ON', weatherPendingCommandSource: 'MANUAL', weatherPendingDecisionId: null,
   };
   Device.findById = async () => stored;
   Device.updateOne = async (_filter, update) => Object.assign(stored, update.$set);
   try {
     await disableSmartIrrigation('esp32_manual');
-    assert.equal(stored.weatherAutomationPaused, true);
     assert.equal(stored.weatherPendingCommandState, 'ON');
     assert.equal(stored.weatherPendingDecisionId, null);
   } finally {
@@ -496,16 +605,21 @@ test('tắt weather irrigation không hủy pending thủ công nhưng khóa rac
   }
 });
 
-test('bật lại weather automation xóa manual pause theo chủ ý admin', async () => {
+test('bật lại AUTO_WEATHER xóa trạng thái FAULT và đóng cảnh báo PUMP_COMMAND_FAULT', async () => {
   const originalUpdateOne = Device.updateOne;
-  const stored = { _id: 'esp32_paused', weatherAutomationPaused: true, weatherIrrigationState: 'ERROR' };
+  const originalNotifUpdateMany = Notification.updateMany;
+  const stored = { _id: 'esp32_fault', weatherIrrigationState: 'FAULT', weatherSafetyOffRequired: true };
+  let resolvedFilter = null;
   Device.updateOne = async (_filter, update) => Object.assign(stored, update.$set);
+  Notification.updateMany = async (filter) => { resolvedFilter = filter; return { modifiedCount: 1 }; };
   try {
-    await resumeSmartIrrigation('esp32_paused');
-    assert.equal(stored.weatherAutomationPaused, false);
+    await resumeSmartIrrigation('esp32_fault');
     assert.equal(stored.weatherIrrigationState, 'IDLE');
+    assert.equal(stored.weatherSafetyOffRequired, false);
+    assert.equal(resolvedFilter.type, 'PUMP_COMMAND_FAULT');
   } finally {
     Device.updateOne = originalUpdateOne;
+    Notification.updateMany = originalNotifUpdateMany;
   }
 });
 
@@ -544,29 +658,35 @@ test('pump_state trùng được xử lý tuần tự và chỉ tạo một Wate
   }
 });
 
-test('Backend startup reconcile pending đã hết hạn mà không cần telemetry', async () => {
+test('Backend startup reconcile pending đã hết hạn sang FAULT và ghi cảnh báo critical', async () => {
   const originalFind = Device.find;
   const originalUpdateOne = Device.updateOne;
   const originalDecisionUpdate = IrrigationDecision.updateOne;
+  const originalNotifUpsert = Notification.findOneAndUpdate;
   const expired = {
     _id: 'esp32_restart', weatherPendingCommandState: 'ON',
     weatherPendingDecisionId: 'decision_restart',
   };
   let decisionStatus;
+  let savedNotification;
   Device.find = async () => [expired];
   Device.updateOne = async (_filter, update) => Object.assign(expired, update.$set);
   IrrigationDecision.updateOne = async (_filter, update) => { decisionStatus = update.$set; };
+  Notification.findOneAndUpdate = async (filter, update) => { savedNotification = { filter, update }; };
   try {
     assert.equal(await reconcileExpiredPendingCommands(BASE_TIME), 1);
     assert.equal(decisionStatus.commandStatus, 'FAILED');
     assert.equal(decisionStatus.commandError, 'DEVICE_ACK_TIMEOUT');
     assert.equal(expired.weatherPendingCommandState, null);
-    assert.equal(expired.weatherIrrigationState, 'ERROR');
+    assert.equal(expired.weatherIrrigationState, 'FAULT');
     assert.equal(expired.weatherSafetyOffRequired, true);
+    assert.equal(savedNotification.filter.type, 'PUMP_COMMAND_FAULT');
+    assert.equal(savedNotification.update.$set.severity, 'critical');
   } finally {
     Device.find = originalFind;
     Device.updateOne = originalUpdateOne;
     IrrigationDecision.updateOne = originalDecisionUpdate;
+    Notification.findOneAndUpdate = originalNotifUpsert;
   }
 });
 
@@ -589,7 +709,7 @@ test('safety/manual override không bị callback publish cũ ghi đè FAILED th
 
 test('thiết bị trở lại sau restart ưu tiên OFF bù trước khi xử lý automation', async () => {
   const harness = createHarness();
-  harness.device.weatherIrrigationState = 'ERROR';
+  harness.device.weatherIrrigationState = 'FAULT';
   harness.device.weatherSafetyOffRequired = true;
   const output = await harness.coordinator.evaluate('esp32_test');
   assert.equal(output.skipped, 'SAFETY_OFF_REQUIRED');
@@ -598,5 +718,5 @@ test('thiết bị trở lại sau restart ưu tiên OFF bù trước khi xử l
   harness.device.pumpState = 'OFF';
   await harness.coordinator.acknowledgePumpState('esp32_test', 'OFF');
   assert.equal(harness.device.weatherSafetyOffRequired, false);
-  assert.equal(harness.device.weatherIrrigationState, 'ERROR');
+  assert.equal(harness.device.weatherIrrigationState, 'FAULT');
 });

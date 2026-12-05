@@ -161,6 +161,7 @@ export interface NotificationItem {
     | 'TEMP_HIGH'
     | 'HUMIDITY_LOW'
     | 'HUMIDITY_HIGH'
+    | 'PUMP_COMMAND_FAULT'
   severity: 'warning' | 'critical'
   message: string
   value?: number | null
@@ -180,6 +181,7 @@ const NOTIFICATION_LABELS: Record<NotificationItem['type'], string> = {
   TEMP_HIGH: 'Nhiệt độ cao',
   HUMIDITY_LOW: 'Độ ẩm không khí thấp',
   HUMIDITY_HIGH: 'Độ ẩm không khí cao',
+  PUMP_COMMAND_FAULT: 'Lỗi điều khiển máy bơm (FAULT)',
 }
 
 type View = 'dashboard' | 'assets' | 'sensors' | 'telemetry' | 'history' | 'users' | 'profile' | 'settings'
@@ -2092,6 +2094,7 @@ export default function Page() {
     Record<string, 'ON' | 'OFF'>
   >({})
   const pendingPumpCommandsRef = useRef<Record<string, 'ON' | 'OFF'>>({})
+  const [weatherRefreshSignal, setWeatherRefreshSignal] = useState(0)
   const [wateringEvents, setWateringEvents] = useState<WateringEventItem[]>([])
   const [assets, setAssets] = useState<AssetItem[]>([])
   const [telemetryLogs, setTelemetryLogs] = useState<any[]>([])
@@ -2885,7 +2888,15 @@ export default function Page() {
             if (targetDeviceId && msg.deviceId === targetDeviceId) {
               setPumpOn(pumpStateOn)
             }
+            setWeatherRefreshSignal((v) => v + 1)
             void refreshWateringHistory()
+          } else if (msg.type === 'WEATHER_MODE_CHANGED') {
+            setWeatherRefreshSignal((v) => v + 1)
+          } else if (msg.type === 'WEATHER_IRRIGATION_FAULT') {
+            setWeatherRefreshSignal((v) => v + 1)
+            void fetchNotifications()
+          } else if (msg.type === 'NOTIFICATION_UPDATED') {
+            void fetchNotifications()
           }
         } catch (e) {
           console.error('Lỗi phân tích WebSocket message:', e)
@@ -2988,12 +2999,14 @@ export default function Page() {
       try {
         await apiRequest<{
           acknowledged?: boolean
+          mode?: 'MANUAL' | 'AUTO_WEATHER'
           pumpState?: 'ON' | 'OFF'
           pumpStartedAt?: string | null
         }>(`/api/devices/${targetDevId}/command`, {
           method: 'POST',
           body: JSON.stringify({ action: 'WATER', state: requestedState }),
         })
+        setWeatherRefreshSignal((v) => v + 1)
         // HTTP 202 chỉ xác nhận đã publish; trạng thái chỉ đổi khi thiết bị
         // phản hồi pump_state và WebSocket phát PUMP_STATE.
         window.setTimeout(() => {
@@ -3547,6 +3560,7 @@ export default function Page() {
                 deviceOnline={Boolean(selectedDashboardDevice?.online)}
                 confirmedPumpState={pumpOn ? 'ON' : 'OFF'}
                 pendingPumpCommand={pendingPumpCommands[selectedDashboardDevice?._id ?? ''] ?? null}
+                externalRefreshSignal={weatherRefreshSignal}
                 isAdmin={user?.role === 'admin'}
               />
 

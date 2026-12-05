@@ -16,7 +16,7 @@ const deviceSchema = new Schema(
     // Trạng thái được lưu trong MongoDB để có thể khôi phục sau khi Backend restart.
     weatherIrrigationState: {
       type: String,
-      enum: ['IDLE', 'DEFERRED', 'WATERING', 'COOLDOWN', 'ERROR'],
+      enum: ['IDLE', 'DEFERRED', 'WATERING', 'COOLDOWN', 'ERROR', 'FAULT'],
       default: 'IDLE',
       index: true,
     },
@@ -25,12 +25,18 @@ const deviceSchema = new Schema(
     weatherCooldownUntil: { type: Date, default: null },
     weatherAutomationPaused: { type: Boolean, default: false },
     weatherPendingCommandState: { type: String, enum: ['ON', 'OFF'], default: null },
+    weatherPendingCommandSource: {
+      type: String,
+      enum: ['AUTO_WEATHER', 'MANUAL', 'SAFETY'],
+      default: null,
+    },
+    weatherPendingRetryCount: { type: Number, default: 0, min: 0 },
     weatherPendingDecisionId: { type: Schema.Types.ObjectId, ref: 'IrrigationDecision', default: null },
     weatherPendingCommandSentAt: { type: Date, default: null },
     weatherPendingCommandExpiresAt: { type: Date, default: null },
     weatherPendingSessionState: {
       type: String,
-      enum: ['IDLE', 'DEFERRED', 'WATERING', 'COOLDOWN', 'ERROR'],
+      enum: ['IDLE', 'DEFERRED', 'WATERING', 'COOLDOWN', 'ERROR', 'FAULT'],
       default: null,
     },
     weatherPendingCooldownUntil: { type: Date, default: null },

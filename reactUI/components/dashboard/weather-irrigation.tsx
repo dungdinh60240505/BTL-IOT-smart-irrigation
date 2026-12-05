@@ -11,6 +11,7 @@ import {
   History,
   LoaderCircle,
   MapPin,
+  OctagonAlert,
   Power,
   RefreshCw,
   Save,
@@ -47,7 +48,11 @@ type WeatherResponse = {
   forecast: WeatherPoint[]
 }
 
+type IrrigationMode = 'MANUAL' | 'AUTO_WEATHER'
+type SessionState = 'IDLE' | 'DEFERRED' | 'WATERING' | 'COOLDOWN' | 'ERROR' | 'FAULT'
+
 type WeatherConfig = {
+  mode?: IrrigationMode
   weather_irrigation_enabled: boolean
   latitude: number
   longitude: number
@@ -57,7 +62,18 @@ type WeatherConfig = {
   max_defer_minutes: number
 }
 
-type ConfigResponse = { deviceId: string; config: WeatherConfig }
+type ConfigResponse = {
+  deviceId: string
+  mode?: IrrigationMode
+  sessionState?: SessionState
+  safetyOffRequired?: boolean
+  pendingCommand?: {
+    state: 'ON' | 'OFF'
+    source: string | null
+    retryCount: number
+  } | null
+  config: WeatherConfig
+}
 
 type DecisionItem = {
   id: string
@@ -75,6 +91,7 @@ type DecisionItem = {
   reevaluateAt: string | null
   commandStatus: 'NOT_REQUIRED' | 'PENDING' | 'SENT' | 'ACKNOWLEDGED' | 'FAILED'
   commandState: string | null
+  commandError?: string | null
 }
 
 type DecisionsResponse = {
@@ -102,6 +119,15 @@ const commandLabels: Record<DecisionItem['commandStatus'], string> = {
   ACKNOWLEDGED: 'Thiết bị đã xác nhận', FAILED: 'Lệnh thất bại',
 }
 
+const sessionLabels: Record<SessionState, string> = {
+  IDLE: 'Sẵn sàng (IDLE)',
+  DEFERRED: 'Đang hoãn chờ mưa (DEFERRED)',
+  WATERING: 'Đang tưới tự động (WATERING)',
+  COOLDOWN: 'Đang nghỉ sau tưới (COOLDOWN)',
+  ERROR: 'Lỗi điều khiển (FAULT)',
+  FAULT: 'LỖI THIẾT BỊ (FAULT)',
+}
+
 function formatDate(value: string | number | null | undefined, timezone = 'Asia/Bangkok') {
   if (!value) return '--'
   const date = typeof value === 'number' ? new Date(value * 1000) : new Date(value)
@@ -127,6 +153,7 @@ export default function WeatherIrrigation({
   deviceOnline,
   confirmedPumpState,
   pendingPumpCommand,
+  externalRefreshSignal = 0,
   isAdmin,
 }: {
   deviceId: string | null
@@ -135,10 +162,13 @@ export default function WeatherIrrigation({
   deviceOnline: boolean
   confirmedPumpState: 'ON' | 'OFF'
   pendingPumpCommand?: 'ON' | 'OFF' | null
+  externalRefreshSignal?: number
   isAdmin: boolean
 }) {
   const [weather, setWeather] = useState<WeatherResponse | null>(null)
   const [config, setConfig] = useState<WeatherConfig | null>(null)
+  const [sessionState, setSessionState] = useState<SessionState>('IDLE')
+  const [serverPendingCommand, setServerPendingCommand] = useState<ConfigResponse['pendingCommand']>(null)
   const [decisions, setDecisions] = useState<DecisionsResponse | null>(null)
   const [draft, setDraft] = useState<DraftConfig>(EMPTY_DRAFT)
   const [loading, setLoading] = useState(false)
@@ -149,6 +179,7 @@ export default function WeatherIrrigation({
   useEffect(() => {
     if (!deviceId) {
       setWeather(null); setConfig(null); setDecisions(null); setError(null)
+      setSessionState('IDLE'); setServerPendingCommand(null)
       return
     }
     const controller = new AbortController()
@@ -167,12 +198,18 @@ export default function WeatherIrrigation({
       if (configResult.status === 'fulfilled') {
         const next = configResult.value.config
         setConfig(next)
+        setSessionState(configResult.value.sessionState ?? 'IDLE')
+        setServerPendingCommand(configResult.value.pendingCommand ?? null)
         setDraft({
           latitude: String(next.latitude), longitude: String(next.longitude),
           rain_probability_threshold: String(next.rain_probability_threshold), rain_amount_threshold: String(next.rain_amount_threshold),
           forecast_hours: String(next.forecast_hours), max_defer_minutes: String(next.max_defer_minutes),
         })
-      } else setConfig(null)
+      } else {
+        setConfig(null)
+        setSessionState('IDLE')
+        setServerPendingCommand(null)
+      }
       if (decisionsResult.status === 'fulfilled') setDecisions(decisionsResult.value)
       else setDecisions(null)
       const failed = [weatherResult, configResult, decisionsResult].filter((item) => item.status === 'rejected').length
@@ -180,7 +217,7 @@ export default function WeatherIrrigation({
       else if (failed > 0) setError('Một phần dữ liệu hiện không khả dụng.')
     }).finally(() => active && setLoading(false))
     return () => { active = false; controller.abort() }
-  }, [deviceId, refreshKey])
+  }, [deviceId, refreshKey, externalRefreshSignal])
 
   useEffect(() => {
     if (!deviceId) return
@@ -189,13 +226,18 @@ export default function WeatherIrrigation({
   }, [deviceId])
 
   const currentDecision = decisions?.items[0] ?? null
+  const currentMode: IrrigationMode = config?.mode ?? (config?.weather_irrigation_enabled ? 'AUTO_WEATHER' : 'MANUAL')
+  const isFault = sessionState === 'FAULT' || sessionState === 'ERROR'
   const isSimulated = /wokwi|sim/i.test(deviceType ?? '')
   const weatherAge = weather ? Date.now() - new Date(weather.updatedAt).getTime() : Number.POSITIVE_INFINITY
   const weatherStale = weatherAge > 30 * 60_000
   const timezone = weather?.timezone ?? decisions?.timezone ?? 'Asia/Bangkok'
   const nextHours = useMemo(() => weather?.forecast ?? [], [weather])
 
-  async function updateConfig(payload: Partial<WeatherConfig>) {
+  const activePendingState = pendingPumpCommand ?? serverPendingCommand?.state ?? null
+  const activeRetryCount = serverPendingCommand?.retryCount ?? 0
+
+  async function updateConfig(payload: Partial<WeatherConfig> & { mode?: IrrigationMode }) {
     if (!deviceId || !isAdmin) return
     setSaving(true); setError(null)
     try {
@@ -203,6 +245,8 @@ export default function WeatherIrrigation({
         method: 'PUT', body: JSON.stringify(payload),
       })
       setConfig(response.config)
+      setSessionState(response.sessionState ?? 'IDLE')
+      setServerPendingCommand(response.pendingCommand ?? null)
       setRefreshKey((value) => value + 1)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Không thể lưu cấu hình.')
@@ -231,6 +275,9 @@ export default function WeatherIrrigation({
           <p className="text-xs text-slate-500">{deviceName ?? deviceId}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className={currentMode === 'AUTO_WEATHER' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-slate-300 bg-slate-100 text-slate-700'}>
+            <Power className="size-3" /> {currentMode === 'AUTO_WEATHER' ? 'Chế độ: AUTO_WEATHER' : 'Chế độ: MANUAL'}
+          </Badge>
           <Badge variant="outline" className={isSimulated ? 'border-violet-200 bg-violet-50 text-violet-700' : 'border-cyan-200 bg-cyan-50 text-cyan-700'}>
             {isSimulated ? <FlaskConical /> : <ShieldCheck />}{isSimulated ? 'Dữ liệu giả lập' : 'Thiết bị thực'}
           </Badge>
@@ -242,6 +289,19 @@ export default function WeatherIrrigation({
           </Button>
         </div>
       </div>
+
+      {isFault && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-900">
+          <OctagonAlert className="mt-0.5 size-4 shrink-0 text-rose-600" />
+          <div>
+            <p className="font-semibold">Cảnh báo an toàn: Thiết bị đang ở trạng thái FAULT</p>
+            <p className="mt-0.5 text-rose-800">
+              Thiết bị không phản hồi xác nhận (ACK) lệnh điều khiển sau 3 lần thử lại hoặc bị mất kết nối giữa phiên tưới tự động.
+              Hệ thống đã khóa tưới tự động — vui lòng kiểm tra máy bơm, relay và kết nối trước khi bật lại chế độ AUTO_WEATHER.
+            </p>
+          </div>
+        </div>
+      )}
 
       {error && <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"><AlertTriangle className="size-4 shrink-0" />{error}</div>}
 
@@ -278,17 +338,37 @@ export default function WeatherIrrigation({
         </Card>
 
         <Card className="bg-white text-slate-900">
-          <CardHeader><CardTitle className="flex items-center gap-2"><Power className="size-5 text-emerald-700" />Trạng thái tự động</CardTitle></CardHeader>
+          <CardHeader><CardTitle className="flex items-center gap-2"><Power className="size-5 text-emerald-700" />Chế độ & Trạng thái</CardTitle></CardHeader>
           <CardContent className="space-y-4">
             <div className="flex items-center justify-between rounded-lg border bg-slate-50 p-3">
-              <div><p className="text-sm font-semibold">Tưới theo thời tiết</p><p className="text-xs text-slate-500">Mặc định tắt; chỉ admin thay đổi</p></div>
-              <Switch checked={Boolean(config?.weather_irrigation_enabled)} disabled={!isAdmin || saving || !config} onCheckedChange={(checked) => void updateConfig({ weather_irrigation_enabled: checked })} aria-label="Bật tắt tưới theo thời tiết" />
+              <div>
+                <p className="text-sm font-semibold">Tự động theo thời tiết ({currentMode})</p>
+                <p className="text-xs text-slate-500">Điều khiển bơm thủ công sẽ tự chuyển về MANUAL</p>
+              </div>
+              <Switch
+                checked={currentMode === 'AUTO_WEATHER'}
+                disabled={!isAdmin || saving || !config}
+                onCheckedChange={(checked) => void updateConfig({ mode: checked ? 'AUTO_WEATHER' : 'MANUAL' })}
+                aria-label="Chuyển đổi chế độ AUTO_WEATHER và MANUAL"
+              />
             </div>
             <div className="grid grid-cols-2 gap-2 text-xs">
-              <StatusBox label="Quyết định" value={currentDecision ? actionLabels[currentDecision.action] : 'Chưa có'} className={currentDecision ? decisionClass(currentDecision.action) : ''} />
-              <StatusBox label="Trạng thái lệnh" value={pendingPumpCommand ? `Đã gửi ${pendingPumpCommand}, chờ thiết bị ACK` : currentDecision ? commandLabels[currentDecision.commandStatus] : 'Chưa có lệnh'} />
+              <StatusBox label="Trạng thái phiên" value={sessionLabels[sessionState] ?? sessionState} className={isFault ? 'border-rose-300 bg-rose-50 text-rose-800' : sessionState === 'WATERING' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : ''} />
+              <StatusBox label="Quyết định gần nhất" value={currentDecision ? actionLabels[currentDecision.action] : 'Chưa có'} className={currentDecision ? decisionClass(currentDecision.action) : ''} />
+              <StatusBox
+                label="Trạng thái lệnh"
+                value={
+                  activePendingState
+                    ? activeRetryCount > 0
+                      ? `Thử lại ${activePendingState} (${activeRetryCount}/3), chờ ACK`
+                      : `Đã gửi ${activePendingState}, chờ thiết bị ACK`
+                    : currentDecision
+                      ? commandLabels[currentDecision.commandStatus]
+                      : 'Chưa có lệnh'
+                }
+                className={activeRetryCount > 0 ? 'border-amber-300 bg-amber-50 text-amber-900' : ''}
+              />
               <StatusBox label="Bơm đã xác nhận" value={confirmedPumpState === 'ON' ? 'ĐANG BẬT' : 'ĐANG TẮT'} className={confirmedPumpState === 'ON' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : ''} />
-              <StatusBox label="Nguồn quyết định" value={currentDecision?.source === 'sensor-fallback' ? 'Dự phòng cảm biến' : currentDecision?.source ?? '--'} />
             </div>
             {currentDecision && <div className="rounded-lg border border-slate-200 p-3 text-xs">
               <p className="font-semibold text-slate-800">{currentDecision.reasonCode}</p><p className="mt-1 text-slate-600">{currentDecision.reasonMessage}</p>

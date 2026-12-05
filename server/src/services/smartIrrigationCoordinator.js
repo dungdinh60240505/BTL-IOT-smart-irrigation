@@ -1,12 +1,24 @@
 const Device = require('../models/Device');
 const Attribute = require('../models/Attribute');
 const Telemetry = require('../models/Telemetry');
+const Notification = require('../models/Notification');
 const IrrigationDecision = require('../models/IrrigationDecision');
 const { sendWaterCommand } = require('./mqttPublisher');
 const { get24HourForecast } = require('./weatherService');
 const { decideSmartIrrigation } = require('./smartIrrigationService');
+const { IRRIGATION_MODES, modeFromEnabled } = require('./attributeConfig');
+const { broadcast, broadcastAll } = require('../ws');
 
 const COMMAND_ACK_TIMEOUT_MS = 15000;
+const MAX_COMMAND_RETRIES = 3;
+
+const ORIGINAL_NOTIFICATION_FIND_ONE_AND_UPDATE = Notification.findOneAndUpdate;
+const ORIGINAL_NOTIFICATION_UPDATE_MANY = Notification.updateMany;
+const ORIGINAL_ATTRIBUTE_FIND_ONE_AND_UPDATE = Attribute.findOneAndUpdate;
+
+function canRunModelMethod(Model, methodName, originalMethod) {
+  return Model.db?.readyState === 1 || Model[methodName] !== originalMethod;
+}
 
 function createSmartIrrigationCoordinator(overrides = {}) {
   const deps = {
@@ -18,6 +30,8 @@ function createSmartIrrigationCoordinator(overrides = {}) {
     createDecision: (values) => IrrigationDecision.create(values),
     updateDecision: (id, update, filter = {}) => IrrigationDecision.updateOne({ _id: id, ...filter }, update),
     updateDevice: (filter, update) => Device.findOneAndUpdate(filter, update, { new: true }),
+    notifyFault: defaultNotifyFault,
+    resolveFaultNotification: defaultResolveFaultNotification,
     scheduleTimeout: scheduleUnrefTimeout,
     ...overrides,
   };
@@ -27,9 +41,9 @@ function createSmartIrrigationCoordinator(overrides = {}) {
     if (!context?.device || !context?.attributes || !context?.telemetry) return { skipped: 'MISSING_CONTEXT' };
     const now = deps.now();
 
-    const pendingResult = await expirePendingCommand(context.device, now, deps);
+    const pendingResult = await handlePendingCommandExpiry(context.device, now, deps);
     if (pendingResult) {
-      if (pendingResult.expiredState === 'ON' && context.device.online) {
+      if (pendingResult.fault && pendingResult.expiredState === 'ON' && context.device.online) {
         await sendCompensatingOff(deviceId, now, deps);
       }
       return pendingResult;
@@ -39,12 +53,14 @@ function createSmartIrrigationCoordinator(overrides = {}) {
       await sendCompensatingOff(deviceId, now, deps);
       return { skipped: 'SAFETY_OFF_REQUIRED' };
     }
-    if (context.device.weatherIrrigationState === 'ERROR') return { skipped: 'STATE_ERROR' };
+    if (context.device.weatherIrrigationState === 'FAULT' || context.device.weatherIrrigationState === 'ERROR') {
+      return { skipped: 'STATE_FAULT' };
+    }
 
+    const mode = modeFromEnabled(context.attributes.weather_irrigation_enabled);
     let forecast = null;
     let contextRefreshed = false;
-    if (context.attributes.weather_irrigation_enabled === true && !context.device.weatherAutomationPaused &&
-        context.device.weatherIrrigationState !== 'WATERING') {
+    if (mode === IRRIGATION_MODES.AUTO_WEATHER && context.device.weatherIrrigationState !== 'WATERING') {
       try {
         forecast = await deps.getForecast(context.attributes);
       } catch (error) {
@@ -55,6 +71,9 @@ function createSmartIrrigationCoordinator(overrides = {}) {
       contextRefreshed = true;
       if (!context?.device || !context?.attributes || !context?.telemetry) return { skipped: 'MISSING_CONTEXT' };
       if (context.device.weatherPendingCommandState) return { skipped: 'COMMAND_PENDING' };
+      if (modeFromEnabled(context.attributes.weather_irrigation_enabled) !== IRRIGATION_MODES.AUTO_WEATHER) {
+        return { skipped: 'MODE_CHANGED_TO_MANUAL' };
+      }
       if (forecast?.latitude !== undefined && (
         forecast.latitude !== normalizedCoordinate(context.attributes.latitude) ||
         forecast.longitude !== normalizedCoordinate(context.attributes.longitude)
@@ -66,53 +85,66 @@ function createSmartIrrigationCoordinator(overrides = {}) {
       if (context.device.weatherPendingCommandState) return { skipped: 'COMMAND_PENDING' };
     }
 
-    const output = context.device.weatherAutomationPaused
-      ? pausedDecision(context.device)
-      : decideSmartIrrigation({
-        config: context.attributes,
-        soil_humidity: context.telemetry.soil_humidity,
-        water_level: context.telemetry.water_level,
-        forecast,
-        pumpState: context.device.pumpState,
-        online: Boolean(context.device.online),
-        telemetryAt: context.telemetry.timestamp,
-        session: {
-          state: context.device.weatherIrrigationState,
-          deferStartedAt: context.device.weatherDeferStartedAt,
-          wateringStartedAt: context.device.weatherWateringStartedAt,
-          cooldownUntil: context.device.weatherCooldownUntil,
-        },
-        now,
-      });
+    const output = decideSmartIrrigation({
+      config: context.attributes,
+      soil_humidity: context.telemetry.soil_humidity,
+      water_level: context.telemetry.water_level,
+      forecast,
+      pumpState: context.device.pumpState,
+      online: Boolean(context.device.online),
+      telemetryAt: context.telemetry.timestamp,
+      session: {
+        state: context.device.weatherIrrigationState,
+        deferStartedAt: context.device.weatherDeferStartedAt,
+        wateringStartedAt: context.device.weatherWateringStartedAt,
+        cooldownUntil: context.device.weatherCooldownUntil,
+      },
+      now,
+    });
 
     const commandState = requiredCommandState(output.action, context.device.pumpState);
     const lastDecision = await deps.getLastDecision(deviceId);
     const changed = !lastDecision || lastDecision.decision !== output.decision || lastDecision.reasonCode !== output.reasonCode;
 
-    // Nếu mất kết nối giữa phiên tự động, pumpState trong DB chỉ là trạng thái
-    // cuối cùng đã biết. Luôn ghi safety-off để khi thiết bị online lại phải OFF
-    // trước khi coordinator được phép đánh giá tiếp.
+    // Nếu mất kết nối giữa phiên tự động, thiết bị đang offline nên lệnh MQTT không thể tới.
+    // Chuyển sang FAULT, phát cảnh báo khẩn cấp và ghi weatherSafetyOffRequired để gửi OFF bù ngay khi online lại.
     if (output.reasonCode === 'DEVICE_OFFLINE' && context.device.weatherIrrigationState === 'WATERING') {
       const decision = changed ? await deps.createDecision(decisionValues(deviceId, context, output, now)) : lastDecision;
       await deps.updateDevice({ _id: deviceId }, { $set: {
-        weatherIrrigationState: 'ERROR',
+        weatherIrrigationState: 'FAULT',
         weatherSafetyOffRequired: true,
         weatherStateUpdatedAt: now,
         ...(decision?._id && { weatherLastDecisionId: decision._id }),
       } });
+      await deps.notifyFault(context.device, {
+        commandState: 'OFF',
+        retryCount: 0,
+        errorCode: 'DEVICE_OFFLINE_DURING_WATERING',
+        now,
+      });
       return { output, decision, commandSent: false, skipped: 'DEVICE_OFFLINE' };
     }
 
     if (commandState && !context.device.online) {
       const decision = changed ? await deps.createDecision(decisionValues(deviceId, context, output, now)) : lastDecision;
       await deps.updateDevice({ _id: deviceId }, { $set: {
-        weatherIrrigationState: 'ERROR',
+        weatherIrrigationState: 'FAULT',
+        weatherSafetyOffRequired: commandState === 'OFF',
         weatherStateUpdatedAt: now,
         ...(decision?._id && { weatherLastDecisionId: decision._id }),
       } });
+      if (commandState === 'OFF') {
+        await deps.notifyFault(context.device, {
+          commandState: 'OFF',
+          retryCount: 0,
+          errorCode: 'DEVICE_OFFLINE_BEFORE_STOP',
+          now,
+        });
+      }
       return { output, decision, commandSent: false, skipped: 'DEVICE_OFFLINE' };
     }
 
+    // Các nhánh không phát lệnh (SKIP, DELAY/DEFER, CONTINUE) lưu trực tiếp, KHÔNG đi qua bước chờ ACK.
     if (!commandState) {
       const decision = changed ? await deps.createDecision(decisionValues(deviceId, context, output, now)) : lastDecision;
       await persistSession(deps, deviceId, output, decision?._id, now);
@@ -131,11 +163,12 @@ function createSmartIrrigationCoordinator(overrides = {}) {
         _id: deviceId,
         pumpState: context.device.pumpState,
         weatherPendingCommandState: null,
-        weatherAutomationPaused: false,
         lastSeenAt: context.device.lastSeenAt,
       },
       { $set: {
         weatherPendingCommandState: commandState,
+        weatherPendingCommandSource: 'AUTO_WEATHER',
+        weatherPendingRetryCount: 0,
         weatherPendingDecisionId: decision._id,
         weatherPendingCommandSentAt: now,
         weatherPendingCommandExpiresAt: expiresAt,
@@ -157,11 +190,20 @@ function createSmartIrrigationCoordinator(overrides = {}) {
         { $set: { commandStatus: 'SENT', commandSentAt: deps.now() } },
         { commandStatus: 'PENDING' }
       );
-      scheduleCoordinatorExpiry(deps, deviceId, decision._id, expiresAt);
+      scheduleCoordinatorExpiry(deps, deviceId, decision._id, commandState, 0, expiresAt);
       return { output, decision, commandSent: true, acknowledged: false };
     } catch (error) {
       await deps.updateDecision(decision._id, { $set: { commandStatus: 'FAILED', commandError: error.message } });
-      await clearPending(deps, deviceId, decision._id, { weatherIrrigationState: 'ERROR' });
+      await clearPending(deps, deviceId, decision._id, {
+        weatherIrrigationState: 'FAULT',
+        weatherSafetyOffRequired: commandState === 'OFF',
+      });
+      await deps.notifyFault(context.device, {
+        commandState,
+        retryCount: 0,
+        errorCode: 'MQTT_PUBLISH_FAILED',
+        now,
+      });
       return { output, decision, commandSent: false, error };
     }
   }
@@ -173,9 +215,11 @@ function createSmartIrrigationCoordinator(overrides = {}) {
     const now = deps.now();
     const expiresAt = device.weatherPendingCommandExpiresAt && new Date(device.weatherPendingCommandExpiresAt);
     if (!expiresAt || expiresAt.getTime() <= now.getTime()) {
-      await expirePendingCommand(device, now, deps);
-      if (state === 'ON') await sendCompensatingOff(deviceId, now, deps);
-      return { acknowledged: false, expired: true };
+      const expiryResult = await handlePendingCommandExpiry(device, now, deps);
+      if (expiryResult?.fault && state === 'ON' && device.online) {
+        await sendCompensatingOff(deviceId, now, deps);
+      }
+      return { acknowledged: false, expired: true, retried: Boolean(expiryResult?.retriedState) };
     }
     const decisionId = device.weatherPendingDecisionId;
     if (decisionId) {
@@ -188,8 +232,7 @@ function createSmartIrrigationCoordinator(overrides = {}) {
     const targetState = device.weatherPendingSessionState || 'IDLE';
     await deps.updateDevice({ _id: deviceId, weatherPendingDecisionId: decisionId }, { $set: {
       weatherIrrigationState: targetState,
-      // Chỉ lệnh ON thuộc phiên tự động mới tạo mốc tưới tự động. Manual ON
-      // vẫn được WateringEvent ghi nhận qua onPumpState nhưng không chiếm session weather.
+      // Chỉ lệnh ON thuộc phiên tự động mới tạo mốc tưới tự động.
       weatherWateringStartedAt: state === 'ON' && targetState === 'WATERING' ? now : null,
       weatherDeferStartedAt: null,
       weatherCooldownUntil: targetState === 'COOLDOWN' ? device.weatherPendingCooldownUntil : null,
@@ -197,6 +240,9 @@ function createSmartIrrigationCoordinator(overrides = {}) {
       weatherStateUpdatedAt: now,
       ...pendingFields(null),
     } });
+    if (state === 'OFF' && targetState !== 'FAULT' && targetState !== 'ERROR') {
+      await deps.resolveFaultNotification(deviceId, now);
+    }
     return { acknowledged: true, decisionId };
   }
 
@@ -209,12 +255,14 @@ async function sendCompensatingOff(deviceId, now, deps) {
     { _id: deviceId, weatherPendingCommandState: null },
     { $set: {
       weatherPendingCommandState: 'OFF',
+      weatherPendingCommandSource: 'SAFETY',
+      weatherPendingRetryCount: 0,
       weatherPendingDecisionId: null,
       weatherPendingCommandSentAt: now,
       weatherPendingCommandExpiresAt: expiresAt,
-      weatherPendingSessionState: 'ERROR',
+      weatherPendingSessionState: 'FAULT',
       weatherPendingCooldownUntil: null,
-      weatherIrrigationState: 'ERROR',
+      weatherIrrigationState: 'FAULT',
       weatherSafetyOffRequired: true,
       weatherStateUpdatedAt: now,
     } }
@@ -222,22 +270,28 @@ async function sendCompensatingOff(deviceId, now, deps) {
   if (!reserved) return false;
   try {
     await deps.publishWaterCommand(deviceId, 'OFF');
-    scheduleCoordinatorExpiry(deps, deviceId, null, expiresAt);
+    scheduleCoordinatorExpiry(deps, deviceId, null, 'OFF', 0, expiresAt);
     return true;
   } catch (error) {
-    await clearPending(deps, deviceId, null, { weatherIrrigationState: 'ERROR' });
+    await clearPending(deps, deviceId, null, { weatherIrrigationState: 'FAULT' });
     return false;
   }
 }
 
-function scheduleCoordinatorExpiry(deps, deviceId, decisionId, expiresAt) {
+function scheduleCoordinatorExpiry(deps, deviceId, decisionId, expectedState, expectedRetry, expiresAt) {
   const delay = Math.max(0, expiresAt.getTime() - deps.now().getTime());
   deps.scheduleTimeout(async () => {
     try {
       const context = await deps.getContext(deviceId);
       const device = context?.device;
-      if (String(device?.weatherPendingDecisionId || '') !== String(decisionId || '')) return;
-      await expirePendingCommand(device, deps.now(), deps);
+      if (!device || device.weatherPendingCommandState !== expectedState) return;
+      if (String(device.weatherPendingDecisionId || '') !== String(decisionId || '')) return;
+      if ((device.weatherPendingRetryCount || 0) !== expectedRetry) return;
+      const now = deps.now();
+      const expiryResult = await handlePendingCommandExpiry(device, now, deps);
+      if (expiryResult?.fault && expiryResult.expiredState === 'ON' && device.online) {
+        await sendCompensatingOff(deviceId, now, deps);
+      }
     } catch (error) {
       console.error(`[smart-irrigation] loi xu ly timeout ${deviceId}:`, error.message);
     }
@@ -259,21 +313,101 @@ async function defaultGetContext(deviceId) {
   return { device, attributes, telemetry };
 }
 
-async function expirePendingCommand(device, now, deps) {
+async function handlePendingCommandExpiry(device, now, deps) {
   if (!device.weatherPendingCommandState) return null;
   const expiredState = device.weatherPendingCommandState;
   const expiresAt = device.weatherPendingCommandExpiresAt && new Date(device.weatherPendingCommandExpiresAt);
   if (expiresAt && expiresAt.getTime() > now.getTime()) return null;
-  if (device.weatherPendingDecisionId) {
-    await deps.updateDecision(device.weatherPendingDecisionId, { $set: {
-      commandStatus: 'FAILED', commandError: 'DEVICE_ACK_TIMEOUT',
+
+  const retryCount = Number.isInteger(device.weatherPendingRetryCount) ? device.weatherPendingRetryCount : 0;
+  const decisionId = device.weatherPendingDecisionId || null;
+
+  // Retry tối đa MAX_COMMAND_RETRIES lần nếu thiết bị vẫn đang online.
+  if (device.online && retryCount < MAX_COMMAND_RETRIES) {
+    const nextRetry = retryCount + 1;
+    const nextExpiresAt = new Date(now.getTime() + COMMAND_ACK_TIMEOUT_MS);
+    const updated = await deps.updateDevice(
+      {
+        _id: device._id,
+        weatherPendingCommandState: expiredState,
+        weatherPendingDecisionId: decisionId,
+        weatherPendingRetryCount: retryCount,
+      },
+      { $set: {
+        weatherPendingRetryCount: nextRetry,
+        weatherPendingCommandSentAt: now,
+        weatherPendingCommandExpiresAt: nextExpiresAt,
+        weatherStateUpdatedAt: now,
+      } }
+    );
+    if (!updated) return { skipped: 'COMMAND_PENDING' };
+
+    try {
+      await deps.publishWaterCommand(device._id, expiredState);
+      if (decisionId) {
+        await deps.updateDecision(
+          decisionId,
+          { $set: {
+            commandStatus: 'SENT',
+            commandSentAt: now,
+            commandError: `RETRY_${nextRetry}_OF_${MAX_COMMAND_RETRIES}`,
+          } },
+          { commandStatus: { $in: ['PENDING', 'SENT'] } }
+        );
+      }
+      scheduleCoordinatorExpiry(deps, device._id, decisionId, expiredState, nextRetry, nextExpiresAt);
+      return { skipped: 'COMMAND_RETRIED', retriedState: expiredState, retryCount: nextRetry, fault: false };
+    } catch (publishError) {
+      return markPendingCommandFault(device, now, deps, {
+        expiredState,
+        decisionId,
+        retryCount: nextRetry,
+        errorCode: 'RETRY_PUBLISH_FAILED',
+        keepSafetyOff: true,
+      });
+    }
+  }
+
+  // Hết số lần retry hoặc thiết bị đã offline -> chuyển sang FAULT và cảnh báo khẩn cấp.
+  const errorCode = !device.online
+    ? 'DEVICE_OFFLINE_DURING_ACK'
+    : 'DEVICE_ACK_TIMEOUT';
+  // Nếu thiết bị offline, giữ weatherSafetyOffRequired = true để gửi OFF bù khi online lại.
+  // Nếu thiết bị đang online mà lệnh OFF đã retry hết MAX_COMMAND_RETRIES vẫn thất bại, chốt FAULT (dừng gửi lặp vô hạn).
+  const keepSafetyOff = !device.online || expiredState === 'ON';
+  return markPendingCommandFault(device, now, deps, {
+    expiredState,
+    decisionId,
+    retryCount,
+    errorCode,
+    keepSafetyOff,
+  });
+}
+
+async function markPendingCommandFault(device, now, deps, {
+  expiredState,
+  decisionId,
+  retryCount,
+  errorCode,
+  keepSafetyOff,
+}) {
+  if (decisionId) {
+    await deps.updateDecision(decisionId, { $set: {
+      commandStatus: 'FAILED',
+      commandError: errorCode,
     } });
   }
-  await clearPending(deps, device._id, device.weatherPendingDecisionId, {
-    weatherIrrigationState: 'ERROR',
-    weatherSafetyOffRequired: true,
+  await clearPending(deps, device._id, decisionId, {
+    weatherIrrigationState: 'FAULT',
+    weatherSafetyOffRequired: Boolean(keepSafetyOff),
   });
-  return { skipped: 'COMMAND_ACK_TIMEOUT', expiredState };
+  await deps.notifyFault(device, {
+    commandState: expiredState,
+    retryCount,
+    errorCode,
+    now,
+  });
+  return { skipped: 'COMMAND_ACK_TIMEOUT', expiredState, retryCount, fault: true };
 }
 
 async function clearPending(deps, deviceId, decisionId, extra = {}) {
@@ -285,6 +419,8 @@ async function clearPending(deps, deviceId, decisionId, extra = {}) {
 function pendingFields(value) {
   return {
     weatherPendingCommandState: value,
+    weatherPendingCommandSource: value,
+    weatherPendingRetryCount: value === null ? 0 : value,
     weatherPendingDecisionId: value,
     weatherPendingCommandSentAt: value,
     weatherPendingCommandExpiresAt: value,
@@ -303,17 +439,6 @@ function normalizedCoordinate(value) {
   return Number.isFinite(value) ? Number(value.toFixed(6)) : value;
 }
 
-function pausedDecision(device) {
-  return {
-    action: 'SKIP', decision: 'SKIP', reasonCode: 'MANUAL_OVERRIDE_PAUSED',
-    reason: 'Tưới tự động đang tạm dừng sau yêu cầu thủ công.', forecastUsed: null,
-    reevaluateAt: null, sessionState: device.weatherIrrigationState || 'IDLE',
-    deferStartedAt: device.weatherDeferStartedAt || null,
-    wateringStartedAt: device.weatherWateringStartedAt || null,
-    cooldownUntil: device.weatherCooldownUntil || null,
-  };
-}
-
 function decisionValues(deviceId, context, output, now) {
   const used = output.forecastUsed?.matchingHour || output.forecastUsed?.hours?.[0] || null;
   return {
@@ -330,6 +455,7 @@ function decisionValues(deviceId, context, output, now) {
     reasonMessage: output.reason,
     decidedAt: now,
     reevaluateAt: output.reevaluateAt,
+    commandStatus: 'NOT_REQUIRED',
   };
 }
 
@@ -339,9 +465,82 @@ async function persistSession(deps, deviceId, output, decisionId, now) {
     weatherDeferStartedAt: output.deferStartedAt,
     weatherWateringStartedAt: output.wateringStartedAt,
     weatherCooldownUntil: output.cooldownUntil,
+    weatherAutomationPaused: false,
     weatherStateUpdatedAt: now,
     ...(decisionId && { weatherLastDecisionId: decisionId }),
   } });
+}
+
+async function defaultNotifyFault(device, { commandState, retryCount = 0, errorCode, now = new Date() }) {
+  const deviceId = String(device?._id || device);
+  const actionLabel = commandState === 'OFF' ? 'TẮT' : 'BẬT';
+  const message = errorCode === 'DEVICE_OFFLINE_DURING_WATERING'
+    ? `Thiết bị ${deviceId} mất kết nối khi máy bơm đang chạy tự động (trạng thái FAULT). Hệ thống sẽ gửi lệnh tắt bù ngay khi thiết bị kết nối lại.`
+    : `Thiết bị ${deviceId} không xác nhận (ACK) lệnh ${actionLabel} máy bơm sau ${retryCount} lần thử lại (${errorCode}). Đã chuyển sang trạng thái FAULT, vui lòng kiểm tra máy bơm ngay!`;
+
+  if (canRunModelMethod(Notification, 'findOneAndUpdate', ORIGINAL_NOTIFICATION_FIND_ONE_AND_UPDATE)) {
+    try {
+      await Notification.findOneAndUpdate(
+        { deviceId, type: 'PUMP_COMMAND_FAULT', active: true },
+        {
+          $set: {
+            severity: 'critical',
+            message,
+            lastTriggeredAt: now,
+          },
+          $setOnInsert: {
+            deviceId,
+            assetId: device?.assetId || null,
+            type: 'PUMP_COMMAND_FAULT',
+            active: true,
+            read: false,
+            source: 'smart-irrigation',
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+    } catch (error) {
+      if (error.code !== 11000) {
+        console.error(`[smart-irrigation] khong luu duoc canh bao FAULT cho ${deviceId}:`, error.message);
+      }
+    }
+  }
+
+  broadcast(deviceId, 'WEATHER_IRRIGATION_FAULT', {
+    state: 'FAULT',
+    commandState,
+    retryCount,
+    errorCode,
+    message,
+    timestamp: now,
+  });
+  broadcastAll('NOTIFICATION_UPDATED', { deviceId, type: 'PUMP_COMMAND_FAULT', severity: 'critical' });
+}
+
+async function defaultResolveFaultNotification(deviceId, now = new Date()) {
+  const id = String(deviceId);
+  if (!canRunModelMethod(Notification, 'updateMany', ORIGINAL_NOTIFICATION_UPDATE_MANY)) return;
+  try {
+    const res = await Notification.updateMany(
+      { deviceId: id, type: 'PUMP_COMMAND_FAULT', active: true },
+      { $set: { active: false, resolvedAt: now } }
+    );
+    if (res?.modifiedCount > 0) {
+      broadcastAll('NOTIFICATION_UPDATED', { deviceId: id, type: 'PUMP_COMMAND_FAULT', resolved: true });
+    }
+  } catch (error) {
+    console.error(`[smart-irrigation] khong dong duoc canh bao FAULT cho ${id}:`, error.message);
+  }
+}
+
+function broadcastIrrigationMode(deviceId, mode, weatherIrrigationState = 'IDLE') {
+  const id = String(deviceId);
+  broadcast(id, 'WEATHER_MODE_CHANGED', {
+    mode,
+    weather_irrigation_enabled: mode === IRRIGATION_MODES.AUTO_WEATHER,
+    weatherIrrigationState,
+    timestamp: new Date(),
+  });
 }
 
 const defaultCoordinator = createSmartIrrigationCoordinator();
@@ -378,6 +577,7 @@ function createCoalescingEvaluationQueue(evaluate) {
   };
 }
 
+// Chuyển dứt điểm sang mode = MANUAL khi người dùng dừng thủ công (không dùng cờ pause ngầm).
 async function pauseSmartIrrigationForManualStop(deviceId) {
   const device = await Device.findById(deviceId);
   if (device?.weatherPendingDecisionId) {
@@ -385,8 +585,15 @@ async function pauseSmartIrrigationForManualStop(deviceId) {
       commandStatus: 'FAILED', commandError: 'CANCELLED_BY_MANUAL_STOP',
     } });
   }
+  if (canRunModelMethod(Attribute, 'findOneAndUpdate', ORIGINAL_ATTRIBUTE_FIND_ONE_AND_UPDATE)) {
+    await Attribute.findOneAndUpdate(
+      { deviceId: String(deviceId) },
+      { $set: { weather_irrigation_enabled: false } },
+      { upsert: true }
+    );
+  }
   await Device.updateOne({ _id: deviceId }, { $set: {
-    weatherAutomationPaused: true,
+    weatherAutomationPaused: false,
     weatherIrrigationState: 'IDLE',
     weatherDeferStartedAt: null,
     weatherWateringStartedAt: null,
@@ -395,27 +602,41 @@ async function pauseSmartIrrigationForManualStop(deviceId) {
     weatherStateUpdatedAt: new Date(),
     ...pendingFields(null),
   } });
+  broadcastIrrigationMode(deviceId, IRRIGATION_MODES.MANUAL, 'IDLE');
 }
 
 async function resumeSmartIrrigation(deviceId) {
+  const now = new Date();
   await Device.updateOne({ _id: deviceId }, { $set: {
     weatherAutomationPaused: false,
     weatherIrrigationState: 'IDLE',
-    weatherStateUpdatedAt: new Date(),
+    weatherSafetyOffRequired: false,
+    weatherStateUpdatedAt: now,
   } });
+  await defaultResolveFaultNotification(deviceId, now);
+  broadcastIrrigationMode(deviceId, IRRIGATION_MODES.AUTO_WEATHER, 'IDLE');
 }
 
 async function registerManualWaterCommand(deviceId, state) {
-  // ON/OFF tại API đều là phiên thủ công; chỉ cấu hình bật lại mới resume weather automation.
-  return registerWaterCommandPending(deviceId, state, true);
+  // Phương án A: Điều khiển thủ công chuyển thẳng thiết bị về mode = MANUAL (tắt chế độ tự động thời tiết).
+  if (canRunModelMethod(Attribute, 'findOneAndUpdate', ORIGINAL_ATTRIBUTE_FIND_ONE_AND_UPDATE)) {
+    await Attribute.findOneAndUpdate(
+      { deviceId: String(deviceId) },
+      { $set: { weather_irrigation_enabled: false } },
+      { upsert: true }
+    );
+  }
+  const result = await registerWaterCommandPending(deviceId, state, 'MANUAL');
+  broadcastIrrigationMode(deviceId, IRRIGATION_MODES.MANUAL, 'IDLE');
+  return result;
 }
 
 async function registerSafetyWaterCommand(deviceId, state) {
-  // Lệnh an toàn của cơ chế cũ không được tự ý bỏ manual pause hiện tại.
-  return registerWaterCommandPending(deviceId, state, null);
+  // Lệnh ngắt an toàn của cơ chế bảo vệ cảm biến giữ nguyên mode hiện tại của người dùng.
+  return registerWaterCommandPending(deviceId, state, 'SAFETY');
 }
 
-async function registerWaterCommandPending(deviceId, state, paused) {
+async function registerWaterCommandPending(deviceId, state, source = 'MANUAL') {
   const now = new Date();
   const current = await Device.findById(deviceId);
   if (current?.weatherPendingCommandState && !current.weatherPendingDecisionId) {
@@ -434,14 +655,14 @@ async function registerWaterCommandPending(deviceId, state, paused) {
     weatherPendingCommandState: current?.weatherPendingCommandState || null,
     weatherPendingDecisionId: current?.weatherPendingDecisionId || null,
   }, { $set: {
-    weatherAutomationPaused: paused === null
-      ? Boolean(current?.weatherAutomationPaused)
-      : paused,
+    weatherAutomationPaused: false,
     weatherIrrigationState: 'IDLE',
     weatherDeferStartedAt: null,
     weatherWateringStartedAt: null,
     weatherCooldownUntil: null,
     weatherPendingCommandState: state,
+    weatherPendingCommandSource: source,
+    weatherPendingRetryCount: 0,
     weatherPendingDecisionId: null,
     weatherPendingCommandSentAt: now,
     weatherPendingCommandExpiresAt: expiresAt,
@@ -455,29 +676,40 @@ async function registerWaterCommandPending(deviceId, state, paused) {
     error.code = 'COMMAND_PENDING';
     throw error;
   }
-  schedulePersistedPendingExpiry(deviceId, state, null, expiresAt);
+  schedulePersistedPendingExpiry(deviceId, state, null, 0, expiresAt);
   return { expiresAt };
 }
 
 async function failRegisteredWaterCommand(deviceId, state) {
-  return Device.updateOne({
+  const now = new Date();
+  const res = await Device.updateOne({
     _id: deviceId,
     weatherPendingCommandState: state,
     weatherPendingDecisionId: null,
   }, { $set: {
-    weatherIrrigationState: 'ERROR',
-    weatherSafetyOffRequired: true,
-    weatherStateUpdatedAt: new Date(),
+    weatherIrrigationState: 'FAULT',
+    weatherSafetyOffRequired: state === 'OFF',
+    weatherStateUpdatedAt: now,
     ...pendingFields(null),
   } });
+  if (state === 'OFF') {
+    await defaultNotifyFault({ _id: deviceId }, {
+      commandState: state,
+      retryCount: 0,
+      errorCode: 'MQTT_PUBLISH_FAILED',
+      now,
+    });
+  }
+  return res;
 }
 
-function schedulePersistedPendingExpiry(deviceId, state, decisionId, expiresAt) {
+function schedulePersistedPendingExpiry(deviceId, state, decisionId, expectedRetry, expiresAt) {
   scheduleUnrefTimeout(async () => {
     try {
       const device = await Device.findById(deviceId);
       if (!device || device.weatherPendingCommandState !== state ||
-          String(device.weatherPendingDecisionId || '') !== String(decisionId || '')) return;
+          String(device.weatherPendingDecisionId || '') !== String(decisionId || '') ||
+          (device.weatherPendingRetryCount || 0) !== expectedRetry) return;
       const storedExpiry = device.weatherPendingCommandExpiresAt && new Date(device.weatherPendingCommandExpiresAt);
       if (storedExpiry && storedExpiry.getTime() > Date.now()) return;
       await expirePersistedPendingCommand(device, new Date());
@@ -487,23 +719,72 @@ function schedulePersistedPendingExpiry(deviceId, state, decisionId, expiresAt) 
   }, Math.max(0, expiresAt.getTime() - Date.now()));
 }
 
-async function expirePersistedPendingCommand(device, now) {
+async function expirePersistedPendingCommand(device, now, options = {}) {
+  const allowRetry = options.allowRetry !== false;
+  const publishFn = options.publishWaterCommand || sendWaterCommand;
+  const expiredState = device.weatherPendingCommandState;
+  const retryCount = Number.isInteger(device.weatherPendingRetryCount) ? device.weatherPendingRetryCount : 0;
+
+  if (allowRetry && device.online && retryCount < MAX_COMMAND_RETRIES) {
+    const nextRetry = retryCount + 1;
+    const nextExpiresAt = new Date(now.getTime() + COMMAND_ACK_TIMEOUT_MS);
+    const updated = await Device.updateOne({
+      _id: device._id,
+      weatherPendingCommandState: expiredState,
+      weatherPendingDecisionId: device.weatherPendingDecisionId || null,
+      weatherPendingRetryCount: retryCount,
+    }, { $set: {
+      weatherPendingRetryCount: nextRetry,
+      weatherPendingCommandSentAt: now,
+      weatherPendingCommandExpiresAt: nextExpiresAt,
+      weatherStateUpdatedAt: now,
+    } });
+    if (updated?.matchedCount !== 0) {
+      try {
+        await publishFn(device._id, expiredState);
+        if (device.weatherPendingDecisionId) {
+          await IrrigationDecision.updateOne(
+            { _id: device.weatherPendingDecisionId, commandStatus: { $in: ['PENDING', 'SENT'] } },
+            { $set: {
+              commandStatus: 'SENT',
+              commandSentAt: now,
+              commandError: `RETRY_${nextRetry}_OF_${MAX_COMMAND_RETRIES}`,
+            } }
+          );
+        }
+        schedulePersistedPendingExpiry(device._id, expiredState, device.weatherPendingDecisionId || null, nextRetry, nextExpiresAt);
+        return { retried: true, retryCount: nextRetry };
+      } catch {
+        // Rơi xuống nhánh đánh dấu FAULT bên dưới nếu gửi lại MQTT thất bại.
+      }
+    }
+  }
+
+  const errorCode = !device.online ? 'DEVICE_OFFLINE_DURING_ACK' : 'DEVICE_ACK_TIMEOUT';
   if (device.weatherPendingDecisionId) {
     await IrrigationDecision.updateOne(
       { _id: device.weatherPendingDecisionId, commandStatus: { $in: ['PENDING', 'SENT'] } },
-      { $set: { commandStatus: 'FAILED', commandError: 'DEVICE_ACK_TIMEOUT' } }
+      { $set: { commandStatus: 'FAILED', commandError: errorCode } }
     );
   }
+  const keepSafetyOff = !device.online || expiredState === 'ON';
   await Device.updateOne({
     _id: device._id,
-    weatherPendingCommandState: device.weatherPendingCommandState,
+    weatherPendingCommandState: expiredState,
     weatherPendingDecisionId: device.weatherPendingDecisionId || null,
   }, { $set: {
-    weatherIrrigationState: 'ERROR',
-    weatherSafetyOffRequired: true,
+    weatherIrrigationState: 'FAULT',
+    weatherSafetyOffRequired: keepSafetyOff,
     ...pendingFields(null),
     weatherStateUpdatedAt: now,
   } });
+  await defaultNotifyFault(device, {
+    commandState: expiredState,
+    retryCount,
+    errorCode,
+    now,
+  });
+  return { retried: false, fault: true };
 }
 
 async function reconcileExpiredPendingCommands(now = new Date()) {
@@ -514,7 +795,31 @@ async function reconcileExpiredPendingCommands(now = new Date()) {
       { weatherPendingCommandExpiresAt: null },
     ],
   });
-  for (const device of devices) await expirePersistedPendingCommand(device, now);
+  // Lúc khởi động lại server, chốt các lệnh đã hết hạn sang FAULT và yêu cầu gửi OFF bù khi thiết bị kết nối.
+  for (const device of devices) {
+    if (device.weatherPendingDecisionId) {
+      await IrrigationDecision.updateOne(
+        { _id: device.weatherPendingDecisionId, commandStatus: { $in: ['PENDING', 'SENT'] } },
+        { $set: { commandStatus: 'FAILED', commandError: 'DEVICE_ACK_TIMEOUT' } }
+      );
+    }
+    await Device.updateOne({
+      _id: device._id,
+      weatherPendingCommandState: device.weatherPendingCommandState,
+      weatherPendingDecisionId: device.weatherPendingDecisionId || null,
+    }, { $set: {
+      weatherIrrigationState: 'FAULT',
+      weatherSafetyOffRequired: true,
+      ...pendingFields(null),
+      weatherStateUpdatedAt: now,
+    } });
+    await defaultNotifyFault(device, {
+      commandState: device.weatherPendingCommandState,
+      retryCount: device.weatherPendingRetryCount || 0,
+      errorCode: 'SERVER_RESTART_ACK_EXPIRED',
+      now,
+    });
+  }
   return devices.length;
 }
 
@@ -529,17 +834,22 @@ async function disableSmartIrrigation(deviceId) {
   }
   if (!autoOwned) {
     await Device.updateOne({ _id: deviceId }, { $set: {
-      weatherAutomationPaused: true,
-      weatherIrrigationState: 'IDLE',
+      weatherAutomationPaused: false,
+      weatherIrrigationState: device.weatherIrrigationState === 'FAULT' ? 'FAULT' : 'IDLE',
       weatherDeferStartedAt: null,
       weatherWateringStartedAt: null,
       weatherCooldownUntil: null,
       weatherStateUpdatedAt: new Date(),
     } });
+    broadcastIrrigationMode(
+      deviceId,
+      IRRIGATION_MODES.MANUAL,
+      device.weatherIrrigationState === 'FAULT' ? 'FAULT' : 'IDLE'
+    );
     return;
   }
   await Device.updateOne({ _id: deviceId }, { $set: {
-    weatherAutomationPaused: true,
+    weatherAutomationPaused: false,
     weatherIrrigationState: 'IDLE',
     weatherDeferStartedAt: null,
     weatherWateringStartedAt: null,
@@ -548,7 +858,8 @@ async function disableSmartIrrigation(deviceId) {
     weatherStateUpdatedAt: new Date(),
     ...pendingFields(null),
   } });
-  await registerWaterCommandPending(deviceId, 'OFF', true);
+  await registerWaterCommandPending(deviceId, 'OFF', 'SAFETY');
+  broadcastIrrigationMode(deviceId, IRRIGATION_MODES.MANUAL, 'IDLE');
   try {
     await sendWaterCommand(deviceId, 'OFF');
   } catch (error) {
@@ -569,5 +880,6 @@ module.exports = {
   failRegisteredWaterCommand,
   disableSmartIrrigation,
   reconcileExpiredPendingCommands,
-  constants: Object.freeze({ COMMAND_ACK_TIMEOUT_MS }),
+  expirePersistedPendingCommand,
+  constants: Object.freeze({ COMMAND_ACK_TIMEOUT_MS, MAX_COMMAND_RETRIES }),
 };

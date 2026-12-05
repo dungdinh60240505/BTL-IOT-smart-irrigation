@@ -232,6 +232,7 @@ async function sendCommand(req, res) {
 		assetId: device.assetId,
 		action,
 		state,
+		...(action === 'WATER' && { mode: 'MANUAL' }),
 		pumpState: device.pumpState,
 		pumpStartedAt: device.pumpStartedAt ?? null,
 	});

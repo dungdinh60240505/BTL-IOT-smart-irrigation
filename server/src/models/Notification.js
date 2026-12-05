@@ -16,6 +16,7 @@ const notificationSchema = new Schema(
         'TEMP_HIGH',
         'HUMIDITY_LOW',
         'HUMIDITY_HIGH',
+        'PUMP_COMMAND_FAULT',
       ],
     },
     severity: { type: String, enum: ['warning', 'critical'], default: 'warning' },

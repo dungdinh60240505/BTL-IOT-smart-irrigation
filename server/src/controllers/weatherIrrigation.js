@@ -2,7 +2,12 @@ const Device = require('../models/Device');
 const Attribute = require('../models/Attribute');
 const IrrigationDecision = require('../models/IrrigationDecision');
 const { get24HourForecast, WeatherServiceError } = require('../services/weatherService');
-const { validateAttributeCandidate } = require('../services/attributeConfig');
+const {
+  IRRIGATION_MODES,
+  modeFromEnabled,
+  enabledFromMode,
+  validateAttributeCandidate,
+} = require('../services/attributeConfig');
 const { applyAttributeUpdates } = require('../services/attributeUpdateService');
 
 const WEATHER_CONFIG_FIELDS = Object.freeze([
@@ -20,6 +25,7 @@ const WEATHER_CONFIG_FIELDS = Object.freeze([
   'safe_min_water_level',
 ]);
 
+const ALLOWED_REQUEST_FIELDS = new Set([...WEATHER_CONFIG_FIELDS, 'mode']);
 const BOOLEAN_FIELDS = new Set(['weather_irrigation_enabled']);
 const INTEGER_FIELDS = new Set(['forecast_hours', 'max_defer_minutes', 'max_watering_seconds']);
 
@@ -76,10 +82,7 @@ function createWeatherIrrigationController(overrides = {}) {
   async function getWeatherConfig(req, res) {
     const context = await getDeviceConfig(req.params.id, deps);
     if (!context) return res.status(404).json({ error: 'Khong tim thay thiet bi' });
-    return res.json({
-      deviceId: String(context.device._id),
-      config: pickWeatherConfig(context.attributes),
-    });
+    return res.json(buildConfigResponse(context.device, context.attributes));
   }
 
   async function updateWeatherConfig(req, res) {
@@ -92,10 +95,8 @@ function createWeatherIrrigationController(overrides = {}) {
     const modelError = validateAttributeCandidate(existing, String(device._id), validation.updates);
     if (modelError) return res.status(400).json({ error: modelError });
     const attributes = await deps.applyConfigUpdate(device._id, validation.updates);
-    return res.json({
-      deviceId: String(device._id),
-      config: pickWeatherConfig(attributes),
-    });
+    const refreshedDevice = (await deps.findDevice(req.params.id)) || device;
+    return res.json(buildConfigResponse(refreshedDevice, attributes));
   }
 
   async function getIrrigationDecisions(req, res) {
@@ -125,6 +126,28 @@ function createWeatherIrrigationController(overrides = {}) {
   return { getWeather, getWeatherConfig, updateWeatherConfig, getIrrigationDecisions };
 }
 
+function buildConfigResponse(device, attributes) {
+  const config = pickWeatherConfig(attributes);
+  const mode = modeFromEnabled(config.weather_irrigation_enabled);
+  return {
+    deviceId: String(device._id),
+    mode,
+    sessionState: device.weatherIrrigationState || 'IDLE',
+    safetyOffRequired: Boolean(device.weatherSafetyOffRequired),
+    pendingCommand: device.weatherPendingCommandState
+      ? {
+          state: device.weatherPendingCommandState,
+          source: device.weatherPendingCommandSource || null,
+          retryCount: device.weatherPendingRetryCount || 0,
+        }
+      : null,
+    config: {
+      mode,
+      ...config,
+    },
+  };
+}
+
 async function getDeviceConfig(deviceId, deps) {
   const device = await deps.findDevice(deviceId);
   if (!device) return null;
@@ -142,11 +165,20 @@ function validateWeatherConfigRequest(body) {
   }
   const keys = Object.keys(body);
   if (!keys.length) return { error: 'Khong co truong cau hinh can cap nhat' };
-  const unknown = keys.filter((field) => !WEATHER_CONFIG_FIELDS.includes(field));
+  const unknown = keys.filter((field) => !ALLOWED_REQUEST_FIELDS.has(field));
   if (unknown.length) return { error: `Truong khong duoc phep: ${unknown.join(', ')}` };
 
   const updates = {};
+  let mappedModeEnabled;
+  if (Object.prototype.hasOwnProperty.call(body, 'mode')) {
+    mappedModeEnabled = enabledFromMode(body.mode);
+    if (mappedModeEnabled === undefined) {
+      return { error: `mode phai la ${IRRIGATION_MODES.MANUAL} hoac ${IRRIGATION_MODES.AUTO_WEATHER}` };
+    }
+  }
+
   for (const field of keys) {
+    if (field === 'mode') continue;
     const value = body[field];
     if (BOOLEAN_FIELDS.has(field)) {
       if (typeof value !== 'boolean') return { error: `${field} phai la Boolean` };
@@ -156,6 +188,14 @@ function validateWeatherConfigRequest(body) {
     }
     updates[field] = value;
   }
+
+  if (mappedModeEnabled !== undefined) {
+    if (updates.weather_irrigation_enabled !== undefined && updates.weather_irrigation_enabled !== mappedModeEnabled) {
+      return { error: 'mode va weather_irrigation_enabled mau thuan nhau' };
+    }
+    updates.weather_irrigation_enabled = mappedModeEnabled;
+  }
+
   return { updates };
 }
 

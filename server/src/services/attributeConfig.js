@@ -1,5 +1,10 @@
 const Attribute = require('../models/Attribute');
 
+const IRRIGATION_MODES = Object.freeze({
+  MANUAL: 'MANUAL',
+  AUTO_WEATHER: 'AUTO_WEATHER',
+});
+
 const ATTRIBUTE_CONFIG_FIELDS = Object.freeze([
   'firmware_version',
   'safe_min_temperature',
@@ -22,12 +27,26 @@ const ATTRIBUTE_CONFIG_FIELDS = Object.freeze([
   'max_watering_seconds',
 ]);
 
+function modeFromEnabled(enabled) {
+  return enabled === true ? IRRIGATION_MODES.AUTO_WEATHER : IRRIGATION_MODES.MANUAL;
+}
+
+function enabledFromMode(mode) {
+  if (mode === IRRIGATION_MODES.AUTO_WEATHER) return true;
+  if (mode === IRRIGATION_MODES.MANUAL) return false;
+  return undefined;
+}
+
 function pickAttributeUpdates(values = {}) {
   const updates = {};
   for (const field of ATTRIBUTE_CONFIG_FIELDS) {
     if (values[field] !== undefined) {
       updates[field] = values[field] === '' ? null : values[field];
     }
+  }
+  const mappedEnabled = enabledFromMode(values.mode ?? values.irrigation_mode);
+  if (mappedEnabled !== undefined && updates.weather_irrigation_enabled === undefined) {
+    updates.weather_irrigation_enabled = mappedEnabled;
   }
   return updates;
 }
@@ -52,7 +71,10 @@ function validateAttributeCandidate(existing, deviceId, updates) {
 }
 
 module.exports = {
+  IRRIGATION_MODES,
   ATTRIBUTE_CONFIG_FIELDS,
+  modeFromEnabled,
+  enabledFromMode,
   pickAttributeUpdates,
   buildAttributeCandidate,
   validateAttributeCandidate,
