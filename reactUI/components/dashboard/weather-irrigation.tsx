@@ -59,7 +59,9 @@ type WeatherConfig = {
   rain_probability_threshold: number
   rain_amount_threshold: number
   forecast_hours: number
+  critical_soil_threshold: number
   max_defer_minutes: number
+  max_watering_seconds: number
 }
 
 type ConfigResponse = {
@@ -102,12 +104,26 @@ type DecisionsResponse = {
 }
 
 type DraftConfig = Record<
-  'latitude' | 'longitude' | 'rain_probability_threshold' | 'rain_amount_threshold' | 'forecast_hours' | 'max_defer_minutes',
+  | 'latitude'
+  | 'longitude'
+  | 'rain_probability_threshold'
+  | 'rain_amount_threshold'
+  | 'forecast_hours'
+  | 'critical_soil_threshold'
+  | 'max_defer_minutes'
+  | 'max_watering_seconds',
   string
 >
 
 const EMPTY_DRAFT: DraftConfig = {
-  latitude: '', longitude: '', rain_probability_threshold: '', rain_amount_threshold: '', forecast_hours: '', max_defer_minutes: '',
+  latitude: '',
+  longitude: '',
+  rain_probability_threshold: '',
+  rain_amount_threshold: '',
+  forecast_hours: '',
+  critical_soil_threshold: '',
+  max_defer_minutes: '',
+  max_watering_seconds: '',
 }
 
 const actionLabels: Record<DecisionItem['action'], string> = {
@@ -203,7 +219,10 @@ export default function WeatherIrrigation({
         setDraft({
           latitude: String(next.latitude), longitude: String(next.longitude),
           rain_probability_threshold: String(next.rain_probability_threshold), rain_amount_threshold: String(next.rain_amount_threshold),
-          forecast_hours: String(next.forecast_hours), max_defer_minutes: String(next.max_defer_minutes),
+          forecast_hours: String(next.forecast_hours),
+          critical_soil_threshold: String(next.critical_soil_threshold),
+          max_defer_minutes: String(next.max_defer_minutes),
+          max_watering_seconds: String(next.max_watering_seconds),
         })
       } else {
         setConfig(null)
@@ -381,14 +400,16 @@ export default function WeatherIrrigation({
       <Card className="bg-white text-slate-900">
         <CardHeader><CardTitle className="flex items-center gap-2"><MapPin className="size-5 text-cyan-700" />Cấu hình dự báo {isAdmin ? '' : '(chỉ đọc)'}</CardTitle></CardHeader>
         <CardContent>
-          {config ? <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            <ConfigField label="Vĩ độ" field="latitude" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} step="0.000001" />
-            <ConfigField label="Kinh độ" field="longitude" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} step="0.000001" />
+          {config ? <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <ConfigField label="Vĩ độ khu vực" field="latitude" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} step="0.000001" />
+            <ConfigField label="Kinh độ khu vực" field="longitude" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} step="0.000001" />
+            <ConfigField label="Khung giờ xét dự báo (giờ)" field="forecast_hours" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
             <ConfigField label="Ngưỡng xác suất mưa (%)" field="rain_probability_threshold" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
             <ConfigField label="Ngưỡng lượng mưa (mm)" field="rain_amount_threshold" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} step="0.1" />
-            <ConfigField label="Khoảng dự báo (giờ)" field="forecast_hours" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
-            <ConfigField label="Hoãn tối đa (phút)" field="max_defer_minutes" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
-            {isAdmin && <div className="sm:col-span-2 lg:col-span-3"><Button onClick={() => void saveThresholds()} disabled={saving}>{saving ? <LoaderCircle className="animate-spin" /> : <Save />}Lưu cấu hình</Button></div>}
+            <ConfigField label="Ngưỡng đất cực khô (%)" field="critical_soil_threshold" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
+            <ConfigField label="Thời gian hoãn tối đa (phút)" field="max_defer_minutes" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
+            <ConfigField label="Thời gian tưới tối đa (giây)" field="max_watering_seconds" draft={draft} setDraft={setDraft} disabled={!isAdmin || saving} />
+            {isAdmin && <div className="sm:col-span-2 lg:col-span-4"><Button onClick={() => void saveThresholds()} disabled={saving}>{saving ? <LoaderCircle className="animate-spin" /> : <Save />}Lưu cấu hình</Button></div>}
           </div> : <EmptyState loading={loading} text="Không tải được cấu hình thiết bị." />}
         </CardContent>
       </Card>

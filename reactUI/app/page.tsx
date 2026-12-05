@@ -48,6 +48,8 @@ import {
   CheckCircle2,
   AlertTriangle,
   Lock,
+  CloudSun,
+  MapPin,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -89,11 +91,14 @@ export interface DeviceItem {
   _id: string
   name: string
   type?: string
-  assetId?: string | null
+  assetId?: string | { _id: string; name?: string } | null
   online?: boolean
   pumpState?: 'ON' | 'OFF'
   pumpStartedAt?: string | null
   lastSeenAt?: string
+  weatherIrrigationState?: 'IDLE' | 'DEFERRED' | 'WATERING' | 'COOLDOWN' | 'ERROR' | 'FAULT'
+  weatherPendingCommandState?: 'ON' | 'OFF' | null
+  weatherPendingRetryCount?: number
   attributes?: {
     firmware_version?: string
     safe_min_temperature?: number
@@ -105,6 +110,15 @@ export interface DeviceItem {
     safe_min_water_level?: number
     safe_max_water_level?: number
     flow_rate_lpm?: number
+    weather_irrigation_enabled?: boolean
+    latitude?: number
+    longitude?: number
+    rain_probability_threshold?: number
+    rain_amount_threshold?: number
+    forecast_hours?: number
+    critical_soil_threshold?: number
+    max_defer_minutes?: number
+    max_watering_seconds?: number
   } | null
 }
 
@@ -1639,49 +1653,49 @@ function AddModal({
             ) : (
               <>
                 <div>
-                  <Label htmlFor="device-id">Mã thiết bị (Device ID)</Label>
+                  <Label htmlFor="device-id">Mã thiết bị (MQTT Device ID)</Label>
                   <Input
                     id="device-id"
                     value={deviceId}
                     onChange={(e) => setDeviceId(e.target.value)}
-                    placeholder="vd: ESP32-01, SENSOR-DHT22..."
+                    placeholder="vd: esp32_01, esp32_sim..."
                     className="text-black mt-1"
                     required
                   />
                 </div>
                 <div>
-                  <Label htmlFor="device-name">Tên hiển thị</Label>
+                  <Label htmlFor="device-name">Tên thiết bị hiển thị</Label>
                   <Input
                     id="device-name"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="vd: Cảm biến độ ẩm đất khu A"
+                    placeholder="vd: Trạm cảm biến khu vườn A"
                     className="text-black mt-1"
                   />
                 </div>
                 <div>
-                  <Label htmlFor="device-type">Loại thiết bị</Label>
+                  <Label htmlFor="device-type">Phân loại thiết bị</Label>
                   <Input
                     id="device-type"
                     value={type}
                     onChange={(e) => setType(e.target.value)}
-                    placeholder="vd: sensor, pump, light..."
+                    placeholder="vd: esp32, wokwi-sim, sensor..."
                     className="text-black mt-1"
                   />
                 </div>
                 {assets.length > 0 && (
                   <div>
-                    <Label htmlFor="device-asset">Thuộc cây / khu vực nào</Label>
+                    <Label htmlFor="device-asset">Cây trồng / Khu vườn gắn kết</Label>
                     <select
                       id="device-asset"
                       value={selectedAssetId}
                       onChange={(e) => setSelectedAssetId(e.target.value)}
-                      className="mt-1 flex h-8 w-full rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm text-black outline-none"
+                      className="mt-1 flex h-9 w-full rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm text-black outline-none"
                     >
-                      <option value="">-- Không gán --</option>
+                      <option value="">-- Chưa gán cây / khu vườn --</option>
                       {assets.map((a) => (
                         <option key={a._id} value={a._id}>
-                          {a.name} ({a.type})
+                          {a.name} ({assetTypeLabel(a.type)})
                         </option>
                       ))}
                     </select>
@@ -1715,45 +1729,100 @@ function AddModal({
   )
 }
 
+const DEFAULT_DEVICE_WEATHER_ATTRS = {
+  weather_irrigation_enabled: false,
+  latitude: 21.0278,
+  longitude: 105.8342,
+  rain_probability_threshold: 70,
+  rain_amount_threshold: 2,
+  forecast_hours: 3,
+  critical_soil_threshold: 15,
+  max_defer_minutes: 180,
+  max_watering_seconds: 60,
+}
+
+const WEATHER_SESSION_STATE_LABELS: Record<string, string> = {
+  IDLE: 'Sẵn sàng (IDLE)',
+  DEFERRED: 'Đang hoãn chờ mưa (DEFERRED)',
+  WATERING: 'Đang tưới tự động (WATERING)',
+  COOLDOWN: 'Đang nghỉ sau tưới (COOLDOWN)',
+  ERROR: 'Lỗi điều khiển (FAULT)',
+  FAULT: 'Lỗi phản hồi thiết bị (FAULT)',
+}
+
 const FIELD_LABELS: Record<string, string> = {
   _id: 'Mã định danh (ID)',
-  name: 'Tên đối tượng',
-  type: 'Loại / Phân loại',
-  deviceId: 'Mã thiết bị',
-  assetId: 'Thuộc cây / Khu vườn',
-  online: 'Trạng thái hoạt động',
+  name: 'Tên hiển thị',
+  type: 'Phân loại',
+  deviceId: 'Mã thiết bị (MQTT ID)',
+  assetId: 'Cây trồng / Khu vườn gắn kết',
+  assetName: 'Tên cây trồng / Khu vườn',
+  online: 'Trạng thái kết nối',
   pumpState: 'Trạng thái máy bơm',
-  pumpStartedAt: 'Thời điểm bắt đầu bật bơm',
+  pumpStartedAt: 'Thời điểm bật bơm gần nhất',
   lastSeenAt: 'Hoạt động lần cuối',
-  startedAt: 'Thời gian bắt đầu tưới',
-  endedAt: 'Thời gian kết thúc tưới',
-  durationSec: 'Thời lượng tưới (giây)',
-  liters: 'Lượng nước tiêu thụ (Lít)',
-  createdAt: 'Ngày tạo',
+  startedAt: 'Thời điểm bắt đầu tưới',
+  endedAt: 'Thời điểm kết thúc tưới',
+  durationSec: 'Thời lượng tưới',
+  liters: 'Lượng nước tiêu thụ',
+  createdAt: 'Ngày khởi tạo',
   flow_rate_lpm: 'Lưu lượng bơm (Lít/phút)',
-  safe_min_temperature: 'Nhiệt độ tối thiểu cảnh báo (°C)',
-  safe_max_temperature: 'Nhiệt độ tối đa cảnh báo (°C)',
-  safe_min_humidity: 'Độ ẩm không khí tối thiểu cảnh báo (%)',
-  safe_max_humidity: 'Độ ẩm không khí tối đa cảnh báo (%)',
-  safe_min_soil_humidity: 'Độ ẩm đất tối thiểu an toàn (%)',
-  safe_max_soil_humidity: 'Độ ẩm đất tối đa an toàn (%)',
+  safe_min_temperature: 'Ngưỡng nhiệt độ tối thiểu (°C)',
+  safe_max_temperature: 'Ngưỡng nhiệt độ tối đa (°C)',
+  safe_min_humidity: 'Ngưỡng ẩm không khí tối thiểu (%)',
+  safe_max_humidity: 'Ngưỡng ẩm không khí tối đa (%)',
+  safe_min_soil_humidity: 'Ngưỡng độ ẩm đất cần tưới (%)',
+  safe_max_soil_humidity: 'Ngưỡng độ ẩm đất dừng tưới (%)',
   safe_min_water_level: 'Mực nước bể tối thiểu an toàn (%)',
-  safe_max_water_level: 'Mực nước bể tối đa an toàn (%)',
+  safe_max_water_level: 'Mực nước bể tối đa (%)',
   firmware_version: 'Phiên bản Firmware',
-  timestamp: 'Thời gian nhận dữ liệu',
-  temperature: 'Nhiệt độ (°C)',
-  humidity: 'Độ ẩm không khí (%)',
-  soil_humidity: 'Độ ẩm đất (%)',
-  water_level: 'Mực nước bể (%)',
+  timestamp: 'Thời điểm nhận dữ liệu',
+  temperature: 'Nhiệt độ môi trường',
+  humidity: 'Độ ẩm không khí',
+  soil_humidity: 'Độ ẩm đất',
+  water_level: 'Mực nước bể chứa',
+  weatherIrrigationState: 'Trạng thái phiên tưới thời tiết',
+  weatherPendingCommandState: 'Lệnh đang chờ thiết bị xác nhận (ACK)',
+  weatherDeferStartedAt: 'Thời điểm bắt đầu hoãn tưới',
+  weatherWateringStartedAt: 'Thời điểm bắt đầu tưới tự động',
+  weatherCooldownUntil: 'Thời điểm kết thúc nghỉ (Cooldown)',
+  weatherSafetyOffRequired: 'Yêu cầu gửi lệnh tắt bù an toàn',
+  weather_irrigation_enabled: 'Chế độ tưới theo thời tiết',
+  latitude: 'Vĩ độ khu vực (Latitude)',
+  longitude: 'Kinh độ khu vực (Longitude)',
+  forecast_hours: 'Khung giờ xét dự báo',
+  rain_probability_threshold: 'Ngưỡng xác suất mưa hoãn tưới',
+  rain_amount_threshold: 'Ngưỡng lượng mưa hoãn tưới',
+  critical_soil_threshold: 'Ngưỡng đất cực khô khẩn cấp',
+  max_defer_minutes: 'Thời gian hoãn tưới tối đa',
+  max_watering_seconds: 'Thời gian tưới tối đa mỗi phiên',
 }
 
 const IGNORED_FIELDS = new Set(['_id', '__v', 'id', 'updatedAt'])
+const IGNORED_DEVICE_INTERNAL_FIELDS = new Set([
+  'createdAt',
+  'lastSeenAt',
+  'online',
+  'lastAutoOffAt',
+  'attributes',
+  'weatherAutomationPaused',
+  'weatherPendingDecisionId',
+  'weatherLastDecisionId',
+  'weatherPendingCommandSource',
+  'weatherPendingRetryCount',
+  'weatherPendingCommandSentAt',
+  'weatherPendingCommandExpiresAt',
+  'weatherPendingSessionState',
+  'weatherPendingCooldownUntil',
+  'weatherStateUpdatedAt',
+])
 
 function DetailModal({
   title,
   data,
   kind,
   assets,
+  isAdmin = false,
   onClose,
   onUpdated,
 }: {
@@ -1761,6 +1830,7 @@ function DetailModal({
   data: Record<string, any>
   kind?: 'sensors' | 'assets' | 'history' | 'telemetry'
   assets: AssetItem[]
+  isAdmin?: boolean
   onClose: () => void
   onUpdated?: () => void
 }) {
@@ -1772,25 +1842,67 @@ function DetailModal({
     : Boolean(data._id && 'name' in data && !('deviceId' in data) && !('pumpState' in data))
   const canEdit = isDevice || isAsset
 
+  const resolveInitialAssetId = (rawAsset: any) =>
+    typeof rawAsset === 'object' && rawAsset !== null ? rawAsset._id || '' : rawAsset || ''
+
+  const resolveInitialWeatherDraft = (attrs: any) => ({
+    weather_irrigation_enabled: Boolean(
+      attrs?.weather_irrigation_enabled ?? DEFAULT_DEVICE_WEATHER_ATTRS.weather_irrigation_enabled,
+    ),
+    latitude: String(attrs?.latitude ?? DEFAULT_DEVICE_WEATHER_ATTRS.latitude),
+    longitude: String(attrs?.longitude ?? DEFAULT_DEVICE_WEATHER_ATTRS.longitude),
+    forecast_hours: String(attrs?.forecast_hours ?? DEFAULT_DEVICE_WEATHER_ATTRS.forecast_hours),
+    rain_probability_threshold: String(
+      attrs?.rain_probability_threshold ?? DEFAULT_DEVICE_WEATHER_ATTRS.rain_probability_threshold,
+    ),
+    rain_amount_threshold: String(
+      attrs?.rain_amount_threshold ?? DEFAULT_DEVICE_WEATHER_ATTRS.rain_amount_threshold,
+    ),
+    critical_soil_threshold: String(
+      attrs?.critical_soil_threshold ?? DEFAULT_DEVICE_WEATHER_ATTRS.critical_soil_threshold,
+    ),
+    max_defer_minutes: String(
+      attrs?.max_defer_minutes ?? DEFAULT_DEVICE_WEATHER_ATTRS.max_defer_minutes,
+    ),
+    max_watering_seconds: String(
+      attrs?.max_watering_seconds ?? DEFAULT_DEVICE_WEATHER_ATTRS.max_watering_seconds,
+    ),
+  })
+
   const [isEditing, setIsEditing] = useState(false)
   const [name, setName] = useState(data.name || '')
   const [type, setType] = useState(
     isAsset ? resolveAssetVariant(data.type) : data.type || '',
   )
-  const [assetId, setAssetId] = useState(data.assetId || '')
+  const [assetId, setAssetId] = useState(resolveInitialAssetId(data.assetId))
+  const [weatherDraft, setWeatherDraft] = useState(() => resolveInitialWeatherDraft(data.attributes))
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    setName(data.name || '')
+    setType(isAsset ? resolveAssetVariant(data.type) : data.type || '')
+    setAssetId(resolveInitialAssetId(data.assetId))
+    setWeatherDraft(resolveInitialWeatherDraft(data.attributes))
+  }, [data._id, isAsset])
 
   const formatValue = (key: string, val: any): string => {
     if (val === null || val === undefined) return 'Chưa có'
     if (key === 'online') return val ? 'Trực tuyến (Online)' : 'Ngoại tuyến (Offline)'
-    if (key === 'pumpState') return val === 'ON' ? 'Đang bật' : 'Đang tắt'
+    if (key === 'pumpState') return val === 'ON' ? 'Đang bật (ON)' : 'Đang tắt (OFF)'
+    if (key === 'weatherIrrigationState') return WEATHER_SESSION_STATE_LABELS[String(val)] || String(val)
+    if (key === 'weatherPendingCommandState') {
+      const retries = Number(data.weatherPendingRetryCount || 0)
+      return retries > 0 ? `Lệnh ${val} (thử lại ${retries}/3)` : `Lệnh ${val}`
+    }
     if (key === 'type' && isAsset) return assetTypeLabel(val)
     if (key === 'assetId') {
-      const ast = assets.find((a) => a._id === val)
+      const idVal = resolveInitialAssetId(val)
+      if (!idVal) return 'Chưa gán cây / khu vườn'
+      const ast = assets.find((a) => String(a._id) === String(idVal))
       return ast ? ast.name : 'Không xác định'
     }
-    if (typeof val === 'boolean') return val ? 'Bật' : 'Tắt'
+    if (typeof val === 'boolean') return val ? 'Đang bật' : 'Đang tắt'
     if (key === 'temperature' && typeof val === 'number') return `${val} °C`
     if (key === 'humidity' && typeof val === 'number') return `${val} %`
     if (key === 'soil_humidity' && typeof val === 'number') return `${val} %`
@@ -1801,7 +1913,7 @@ function DetailModal({
         if (!isNaN(d.getTime())) return d.toLocaleString('vi-VN')
       } catch { }
     }
-    if (key.includes('At') && typeof val === 'string') {
+    if ((key.includes('At') || key.endsWith('Until')) && typeof val === 'string') {
       try {
         const d = new Date(val)
         if (!isNaN(d.getTime())) return d.toLocaleString('vi-VN')
@@ -1822,16 +1934,53 @@ function DetailModal({
     setSubmitting(true)
     try {
       if (isDevice) {
-        await apiRequest(`/api/devices/${data._id}`, {
+        const payload: Record<string, any> = {
+          name: name.trim(),
+          type: type.trim(),
+          assetId: assetId || null,
+        }
+        if (isAdmin) {
+          const parsedWeather = {
+            weather_irrigation_enabled: weatherDraft.weather_irrigation_enabled,
+            latitude: Number(weatherDraft.latitude),
+            longitude: Number(weatherDraft.longitude),
+            forecast_hours: Number(weatherDraft.forecast_hours),
+            rain_probability_threshold: Number(weatherDraft.rain_probability_threshold),
+            rain_amount_threshold: Number(weatherDraft.rain_amount_threshold),
+            critical_soil_threshold: Number(weatherDraft.critical_soil_threshold),
+            max_defer_minutes: Number(weatherDraft.max_defer_minutes),
+            max_watering_seconds: Number(weatherDraft.max_watering_seconds),
+          }
+          const numericKeys = [
+            'latitude',
+            'longitude',
+            'forecast_hours',
+            'rain_probability_threshold',
+            'rain_amount_threshold',
+            'critical_soil_threshold',
+            'max_defer_minutes',
+            'max_watering_seconds',
+          ] as const
+          if (numericKeys.some((k) => !Number.isFinite(parsedWeather[k]) || weatherDraft[k].trim() === '')) {
+            throw new Error('Vui lòng nhập số hợp lệ cho toàn bộ các thông số thời tiết.')
+          }
+          if (!Number.isInteger(parsedWeather.forecast_hours) || parsedWeather.forecast_hours < 1 || parsedWeather.forecast_hours > 24) {
+            throw new Error('Khung giờ xét dự báo phải là số nguyên từ 1 đến 24 giờ.')
+          }
+          if (!Number.isInteger(parsedWeather.max_defer_minutes) || parsedWeather.max_defer_minutes < 1) {
+            throw new Error('Thời gian hoãn tưới tối đa phải là số nguyên dương (phút).')
+          }
+          if (!Number.isInteger(parsedWeather.max_watering_seconds) || parsedWeather.max_watering_seconds < 1 || parsedWeather.max_watering_seconds > 3600) {
+            throw new Error('Thời gian tưới tối đa mỗi phiên phải là số nguyên từ 1 đến 3600 giây.')
+          }
+          Object.assign(payload, parsedWeather)
+        }
+        await apiRequest(`/api/devices/${encodeURIComponent(data._id)}`, {
           method: 'PUT',
-          body: JSON.stringify({
-            name: name.trim(),
-            type: type.trim(),
-            assetId: assetId || null,
-          }),
+          body: JSON.stringify(payload),
         })
       } else if (isAsset) {
-        await apiRequest(`/api/assets/${data._id}`, {
+        await apiRequest(`/api/assets/${encodeURIComponent(data._id)}`, {
           method: 'PUT',
           body: JSON.stringify({
             name: name.trim(),
@@ -1849,26 +1998,37 @@ function DetailModal({
     }
   }
 
-  // Nếu là thiết bị hoặc asset thì không hiển thị _id; device không lặp lại createdAt, lastSeenAt, online ở danh sách
+  // Ẩn các trường kỹ thuật nội bộ hoặc null không cần thiết khi xem Thiết bị
   const ignoredForList = new Set([
     ...IGNORED_FIELDS,
-    ...(isDevice ? ['createdAt', 'lastSeenAt', 'online', 'lastAutoOffAt', 'attributes'] : []),
+    ...(isDevice ? Array.from(IGNORED_DEVICE_INTERNAL_FIELDS) : []),
     ...(isAsset ? ['layout'] : []),
     ...(kind === 'history' ? ['liters'] : []),
   ])
-  const entries = Object.entries(data).filter(([key]) => !ignoredForList.has(key))
+  const entries = Object.entries(data).filter(([key, val]) => {
+    if (ignoredForList.has(key)) return false
+    if (isDevice && (val === null || val === undefined || val === false) &&
+        ['pumpStartedAt', 'weatherPendingCommandState', 'weatherDeferStartedAt', 'weatherWateringStartedAt', 'weatherCooldownUntil', 'weatherSafetyOffRequired'].includes(key)) {
+      return false
+    }
+    return true
+  })
 
-  // Nhãn hiển thị ở chế độ xem giống với form chỉnh sửa
   const viewLabel = (key: string): string => {
-    if (key === 'name') return isDevice ? 'Tên thiết bị' : 'Tên cây / Khu vực'
-    if (key === 'type') return isDevice ? 'Loại thiết bị' : 'Loại cây / Mục đích'
-    if (key === 'assetId') return 'Thuộc cây / Khu vườn nào'
+    if (key === 'name') return isDevice ? 'Tên thiết bị hiển thị' : 'Tên cây / Khu vực'
+    if (key === 'type') return isDevice ? 'Phân loại thiết bị' : 'Loại cây / Mục đích'
+    if (key === 'assetId') return 'Cây trồng / Khu vườn gắn kết'
     return FIELD_LABELS[key] || key
+  }
+
+  const effectiveAttrs = {
+    ...DEFAULT_DEVICE_WEATHER_ATTRS,
+    ...(data.attributes || {}),
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-      <Card className="relative w-full max-w-lg border-slate-200 bg-white shadow-2xl flex flex-col max-h-[88vh]">
+      <Card className={`relative w-full ${isDevice ? 'max-w-2xl' : 'max-w-lg'} border-slate-200 bg-white shadow-2xl flex flex-col max-h-[90vh]`}>
         <Button
           variant="ghost"
           size="icon"
@@ -1879,11 +2039,22 @@ function DetailModal({
           <X className="size-4" />
         </Button>
         <CardHeader className="border-b border-slate-100 pb-3 pr-12 flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="text-base text-slate-900 font-semibold">{title}</CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-base text-slate-900 font-semibold">
+                {isDevice ? `Thiết bị: ${data.name || data._id}` : title}
+              </CardTitle>
+              {isDevice && (
+                <p className="mt-0.5 text-xs font-mono text-slate-500">
+                  MQTT ID: {data._id}
+                </p>
+              )}
+            </div>
             {canEdit && (
-              <div className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5">
-                <span className="text-[11px] font-medium text-black">Chỉnh sửa</span>
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1">
+                <span className="text-xs font-semibold text-emerald-900">
+                  {isEditing ? 'Đang chỉnh sửa' : 'Chế độ chỉnh sửa'}
+                </span>
                 <Switch
                   checked={isEditing}
                   onCheckedChange={setIsEditing}
@@ -1893,94 +2064,375 @@ function DetailModal({
             )}
           </div>
 
-          {/* Badges trên Header Modal cho Thiết bị (online, lastSeenAt, createdAt) */}
+          {/* Huy hiệu tóm tắt trạng thái trên Header Modal Thiết bị */}
           {isDevice && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               <Badge
                 variant="default"
                 className={
                   data.online
                     ? 'bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-[11px]'
-                    : 'bg-red-500 hover:bg-red-600 text-white font-medium text-[11px]'
+                    : 'bg-rose-500 hover:bg-rose-600 text-white font-medium text-[11px]'
                 }
               >
-                {data.online ? '● Online' : '○ Offline'}
+                {data.online ? '● Trực tuyến' : '○ Ngoại tuyến'}
+              </Badge>
+              <Badge
+                variant="outline"
+                className={
+                  effectiveAttrs.weather_irrigation_enabled
+                    ? 'border-cyan-300 bg-cyan-50 text-cyan-800 text-[11px] font-medium'
+                    : 'border-slate-300 bg-slate-50 text-slate-700 text-[11px] font-medium'
+                }
+              >
+                {effectiveAttrs.weather_irrigation_enabled ? 'Tự động thời tiết (AUTO_WEATHER)' : 'Điều khiển thủ công (MANUAL)'}
               </Badge>
               {data.lastSeenAt && (
-                <Badge variant="outline" className="border-slate-300 text-black text-[11px] font-normal bg-slate-50">
-                  Lần cuối: {new Date(data.lastSeenAt).toLocaleString('vi-VN')}
-                </Badge>
-              )}
-              {data.createdAt && (
-                <Badge variant="outline" className="border-slate-300 text-black text-[11px] font-normal bg-slate-50">
-                  Tạo ngày: {new Date(data.createdAt).toLocaleDateString('vi-VN')}
+                <Badge variant="outline" className="border-slate-200 text-slate-600 text-[11px] font-normal bg-slate-50">
+                  Hoạt động cuối: {new Date(data.lastSeenAt).toLocaleString('vi-VN')}
                 </Badge>
               )}
             </div>
           )}
         </CardHeader>
 
-        <CardContent className="overflow-y-auto p-4 flex-1">
+        <CardContent className="overflow-y-auto p-4 sm:p-5 flex-1">
           {error && (
-            <div className="mb-3 p-2 text-xs text-red-600 bg-red-50 rounded border border-red-200">
-              {error}
+            <div className="mb-4 flex items-center gap-2 p-2.5 text-xs text-rose-700 bg-rose-50 rounded-lg border border-rose-200">
+              <AlertTriangle className="size-4 shrink-0 text-rose-600" />
+              <span>{error}</span>
             </div>
           )}
 
           {isEditing ? (
-            <form onSubmit={handleSave} id="edit-form" className="flex flex-col gap-3.5">
-              <div>
-                <Label htmlFor="edit-name">
-                  {isDevice ? 'Tên thiết bị' : 'Tên cây / Khu vực'}
-                </Label>
-                <Input
-                  id="edit-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="text-black mt-1"
-                  required
-                />
-              </div>
-
-              <div>
-                <Label htmlFor="edit-type">
-                  {isDevice ? 'Loại thiết bị' : 'Loại cây / Mục đích'}
-                </Label>
-                {isDevice ? (
-                  <Input
-                    id="edit-type"
-                    value={type}
-                    onChange={(e) => setType(e.target.value)}
-                    className="text-black mt-1"
-                  />
-                ) : (
-                  <AssetTypeSelect
-                    id="edit-type"
-                    value={type}
-                    onChange={setType}
-                  />
+            <form onSubmit={handleSave} id="edit-form" className="space-y-5">
+              {/* Khối 1: Thông tin định danh & Liên kết */}
+              <div className="space-y-3">
+                {isDevice && (
+                  <div className="flex items-center gap-1.5 border-b border-slate-100 pb-1.5">
+                    <Cpu className="size-4 text-emerald-600" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                      Thông tin chung của thiết bị
+                    </h3>
+                  </div>
                 )}
+
+                <div className={isDevice ? 'grid gap-3 sm:grid-cols-2' : 'space-y-3'}>
+                  <div>
+                    <Label htmlFor="edit-name" className="text-xs font-medium text-slate-700">
+                      {isDevice ? 'Tên thiết bị hiển thị' : 'Tên cây / Khu vực'}
+                    </Label>
+                    <Input
+                      id="edit-name"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      className="text-slate-900 mt-1 bg-white"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <Label htmlFor="edit-type" className="text-xs font-medium text-slate-700">
+                      {isDevice ? 'Phân loại thiết bị' : 'Loại cây / Mục đích'}
+                    </Label>
+                    {isDevice ? (
+                      <Input
+                        id="edit-type"
+                        value={type}
+                        onChange={(e) => setType(e.target.value)}
+                        placeholder="vd: esp32, wokwi-sim..."
+                        className="text-slate-900 mt-1 bg-white"
+                      />
+                    ) : (
+                      <AssetTypeSelect
+                        id="edit-type"
+                        value={type}
+                        onChange={setType}
+                      />
+                    )}
+                  </div>
+
+                  {isDevice && (
+                    <div className="sm:col-span-2">
+                      <Label htmlFor="edit-asset" className="text-xs font-medium text-slate-700">
+                        Cây trồng / Khu vườn gắn kết
+                      </Label>
+                      <select
+                        id="edit-asset"
+                        value={assetId}
+                        onChange={(e) => setAssetId(e.target.value)}
+                        className="mt-1 flex h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-sm text-slate-900 outline-none focus:border-emerald-500"
+                      >
+                        <option value="">-- Chưa gán cây / khu vườn --</option>
+                        {assets.map((a) => (
+                          <option key={a._id} value={a._id}>
+                            {a.name} ({assetTypeLabel(a.type)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
               </div>
 
+              {/* Khối 2: Cấu hình tưới tự động theo dự báo thời tiết (chỉ dành cho Modal Device) */}
               {isDevice && (
-                <div>
-                  <Label htmlFor="edit-asset">Thuộc cây / Khu vườn nào</Label>
-                  <select
-                    id="edit-asset"
-                    value={assetId}
-                    onChange={(e) => setAssetId(e.target.value)}
-                    className="mt-1 flex h-8 w-full rounded-lg border border-input bg-transparent px-2.5 py-1 text-sm text-black outline-none"
-                  >
-                    <option value="">-- Không gán --</option>
-                    {assets.map((a) => (
-                      <option key={a._id} value={a._id}>
-                        {a.name} ({a.type})
-                      </option>
-                    ))}
-                  </select>
+                <div className="space-y-3 rounded-xl border border-cyan-100 bg-cyan-50/30 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-100 pb-2">
+                    <div className="flex items-center gap-1.5">
+                      <CloudSun className="size-4 text-cyan-700" />
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-900">
+                        Cấu hình tưới theo dự báo thời tiết
+                      </h3>
+                    </div>
+                    {!isAdmin && (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                        <Lock className="size-3" /> Chỉ Admin mới được sửa thông số này
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2.5">
+                    <div>
+                      <p className="text-xs font-semibold text-slate-900">
+                        Kích hoạt tưới tự động theo thời tiết (AUTO_WEATHER)
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Khi tắt, thiết bị hoạt động ở chế độ điều khiển thủ công (MANUAL)
+                      </p>
+                    </div>
+                    <Switch
+                      checked={weatherDraft.weather_irrigation_enabled}
+                      disabled={!isAdmin || submitting}
+                      onCheckedChange={(checked) =>
+                        setWeatherDraft((prev) => ({ ...prev, weather_irrigation_enabled: checked }))
+                      }
+                      aria-label="Bật tắt tưới tự động theo thời tiết"
+                    />
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <Label htmlFor="edit-lat" className="text-xs font-medium text-slate-700">
+                        Vĩ độ khu vực (Latitude: -90 đến 90)
+                      </Label>
+                      <Input
+                        id="edit-lat"
+                        type="number"
+                        step="0.000001"
+                        min={-90}
+                        max={90}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.latitude}
+                        onChange={(e) => setWeatherDraft((prev) => ({ ...prev, latitude: e.target.value }))}
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-lon" className="text-xs font-medium text-slate-700">
+                        Kinh độ khu vực (Longitude: -180 đến 180)
+                      </Label>
+                      <Input
+                        id="edit-lon"
+                        type="number"
+                        step="0.000001"
+                        min={-180}
+                        max={180}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.longitude}
+                        onChange={(e) => setWeatherDraft((prev) => ({ ...prev, longitude: e.target.value }))}
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-forecast-hours" className="text-xs font-medium text-slate-700">
+                        Khung giờ xét dự báo (1 – 24 giờ)
+                      </Label>
+                      <Input
+                        id="edit-forecast-hours"
+                        type="number"
+                        step="1"
+                        min={1}
+                        max={24}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.forecast_hours}
+                        onChange={(e) => setWeatherDraft((prev) => ({ ...prev, forecast_hours: e.target.value }))}
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-rain-prob" className="text-xs font-medium text-slate-700">
+                        Ngưỡng xác suất mưa hoãn tưới (0 – 100%)
+                      </Label>
+                      <Input
+                        id="edit-rain-prob"
+                        type="number"
+                        step="1"
+                        min={0}
+                        max={100}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.rain_probability_threshold}
+                        onChange={(e) =>
+                          setWeatherDraft((prev) => ({ ...prev, rain_probability_threshold: e.target.value }))
+                        }
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-rain-amount" className="text-xs font-medium text-slate-700">
+                        Ngưỡng lượng mưa hoãn tưới (mm)
+                      </Label>
+                      <Input
+                        id="edit-rain-amount"
+                        type="number"
+                        step="0.1"
+                        min={0}
+                        max={500}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.rain_amount_threshold}
+                        onChange={(e) =>
+                          setWeatherDraft((prev) => ({ ...prev, rain_amount_threshold: e.target.value }))
+                        }
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-critical-soil" className="text-xs font-medium text-slate-700">
+                        Ngưỡng đất cực khô khẩn cấp (%)
+                      </Label>
+                      <Input
+                        id="edit-critical-soil"
+                        type="number"
+                        step="1"
+                        min={0}
+                        max={100}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.critical_soil_threshold}
+                        onChange={(e) =>
+                          setWeatherDraft((prev) => ({ ...prev, critical_soil_threshold: e.target.value }))
+                        }
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-max-defer" className="text-xs font-medium text-slate-700">
+                        Thời gian hoãn tưới tối đa (phút)
+                      </Label>
+                      <Input
+                        id="edit-max-defer"
+                        type="number"
+                        step="1"
+                        min={1}
+                        max={10080}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.max_defer_minutes}
+                        onChange={(e) =>
+                          setWeatherDraft((prev) => ({ ...prev, max_defer_minutes: e.target.value }))
+                        }
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <Label htmlFor="edit-max-watering" className="text-xs font-medium text-slate-700">
+                        Thời gian tưới tối đa mỗi phiên (giây)
+                      </Label>
+                      <Input
+                        id="edit-max-watering"
+                        type="number"
+                        step="1"
+                        min={1}
+                        max={3600}
+                        disabled={!isAdmin || submitting}
+                        value={weatherDraft.max_watering_seconds}
+                        onChange={(e) =>
+                          setWeatherDraft((prev) => ({ ...prev, max_watering_seconds: e.target.value }))
+                        }
+                        className="mt-1 bg-white text-slate-900"
+                      />
+                    </div>
+                  </div>
                 </div>
               )}
             </form>
+          ) : isDevice ? (
+            <div className="space-y-4">
+              {/* Khối xem 1: Thông tin vận hành thiết bị */}
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-1.5 border-b border-slate-100 pb-1.5">
+                  <Cpu className="size-4 text-emerald-600" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+                    Thông tin thiết bị & Vận hành
+                  </h3>
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {entries.map(([key, val]) => (
+                    <div key={key} className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2">
+                      <p className="text-[11px] font-medium text-slate-500">{viewLabel(key)}</p>
+                      <p className="mt-0.5 text-xs font-semibold text-slate-900 break-words">
+                        {formatValue(key, val)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Khối xem 2: Thông số cấu hình tưới theo thời tiết */}
+              <div className="space-y-2.5 rounded-xl border border-cyan-100 bg-cyan-50/25 p-3.5">
+                <div className="flex items-center justify-between gap-2 border-b border-cyan-100 pb-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <CloudSun className="size-4 text-cyan-700" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-900">
+                      Thông số tưới theo dự báo thời tiết
+                    </h3>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                    <MapPin className="size-3 text-cyan-600" />
+                    {effectiveAttrs.latitude}, {effectiveAttrs.longitude}
+                  </span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 text-xs">
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.weather_irrigation_enabled}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">
+                      {effectiveAttrs.weather_irrigation_enabled ? 'Bật (AUTO_WEATHER)' : 'Tắt (MANUAL)'}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.forecast_hours}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">{effectiveAttrs.forecast_hours} giờ tới</p>
+                  </div>
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.rain_probability_threshold}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">{effectiveAttrs.rain_probability_threshold}%</p>
+                  </div>
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.rain_amount_threshold}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">{effectiveAttrs.rain_amount_threshold} mm</p>
+                  </div>
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.critical_soil_threshold}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">{effectiveAttrs.critical_soil_threshold}%</p>
+                  </div>
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.max_defer_minutes}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">{effectiveAttrs.max_defer_minutes} phút</p>
+                  </div>
+                  <div className="rounded-lg border border-white bg-white px-3 py-2 shadow-2xs sm:col-span-2">
+                    <p className="text-[11px] text-slate-500">{FIELD_LABELS.max_watering_seconds}</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">
+                      {effectiveAttrs.max_watering_seconds} giây ({effectiveAttrs.max_watering_seconds * 1000} ms)
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
           ) : canEdit ? (
             <div className="flex flex-col gap-3.5">
               {entries.map(([key, val]) => (
@@ -2024,8 +2476,9 @@ function DetailModal({
                 variant="outline"
                 onClick={() => {
                   setName(data.name || '')
-                  setType(data.type || '')
-                  setAssetId(data.assetId || '')
+                  setType(isAsset ? resolveAssetVariant(data.type) : data.type || '')
+                  setAssetId(resolveInitialAssetId(data.assetId))
+                  setWeatherDraft(resolveInitialWeatherDraft(data.attributes))
                   setIsEditing(false)
                   setError('')
                 }}
@@ -2040,14 +2493,14 @@ function DetailModal({
                 disabled={submitting}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-4"
               >
-                {submitting ? 'Đang lưu...' : 'Lưu vào DB'}
+                {submitting ? 'Đang lưu...' : 'Lưu thay đổi'}
               </Button>
             </>
           ) : (
             <Button
               variant="default"
               onClick={onClose}
-              className="border border-slate-300 bg-slate-200 text-black text-xs font-semibold px-5"
+              className="border border-slate-300 bg-slate-200 hover:bg-slate-300 text-black text-xs font-semibold px-5"
             >
               Đóng
             </Button>
@@ -4074,9 +4527,11 @@ export default function Page() {
           }
           kind={detailModalData.kind}
           assets={assets}
+          isAdmin={user?.role === 'admin'}
           onClose={() => setDetailModalData(null)}
           onUpdated={() => {
             fetchData()
+            setWeatherRefreshSignal((v) => v + 1)
           }}
         />
       )}
