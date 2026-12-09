@@ -7,8 +7,8 @@ const PERSISTED_DECISIONS = Object.freeze({
 });
 const TELEMETRY_MAX_AGE_MS = 120000;
 const TELEMETRY_FUTURE_TOLERANCE_MS = 300000;
-const DEFER_RECHECK_MS = 1800000;
-const RESTART_COOLDOWN_MS = 900000;
+const DEFER_RECHECK_MS = 60000;
+const RESTART_COOLDOWN_MS = 30000;
 
 // Pure function: không đọc DB, gọi Weather API hay gửi MQTT.
 function decideSmartIrrigation(input = {}) {
@@ -81,7 +81,7 @@ function decideSmartIrrigation(input = {}) {
     });
   }
   if (session.state === SESSION_STATES.DEFERRED && session.deferStartedAt &&
-      nowMs - session.deferStartedAt.getTime() >= config.maxDeferMs) {
+    nowMs - session.deferStartedAt.getTime() >= config.maxDeferMs) {
     return startWatering('MAX_DEFER_TIME_REACHED', 'Đã đạt thời gian hoãn tối đa trong khi đất vẫn khô.', now);
   }
 
@@ -119,13 +119,13 @@ function normalizeConfig(config) {
     maxWateringMs: config.max_watering_seconds * 1000
   };
   const numbers = [value.soilMin, value.soilMax, value.waterMin, value.criticalSoil,
-    value.rainProbabilityThreshold, value.rainAmountThreshold, value.maxDeferMs, value.maxWateringMs];
+  value.rainProbabilityThreshold, value.rainAmountThreshold, value.maxDeferMs, value.maxWateringMs];
   if (!numbers.every(Number.isFinite) || !Number.isInteger(value.forecastHours) || value.forecastHours < 1 || value.forecastHours > 24) {
     return { valid: false, reason: 'Cấu hình ngưỡng hoặc thời lượng không hợp lệ.' };
   }
   if (![value.criticalSoil, value.soilMin, value.soilMax, value.waterMin].every(isPercentage) ||
-      value.criticalSoil > value.soilMin || value.soilMin > value.soilMax ||
-      !isPercentage(value.rainProbabilityThreshold) || value.rainAmountThreshold < 0 || value.maxDeferMs <= 0 || value.maxWateringMs <= 0) {
+    value.criticalSoil > value.soilMin || value.soilMin > value.soilMax ||
+    !isPercentage(value.rainProbabilityThreshold) || value.rainAmountThreshold < 0 || value.maxDeferMs <= 0 || value.maxWateringMs <= 0) {
     return { valid: false, reason: 'Quan hệ ngưỡng hoặc thời lượng không hợp lệ.' };
   }
   return { valid: true, value };
@@ -163,7 +163,7 @@ function selectForecast(forecast, nowMs, forecastHours) {
   const hours = rawHours.flatMap((hour) => {
     const precipitation = forecastPrecipitation(hour || {});
     if (!Number.isInteger(hour?.time) || hour.time <= nowSeconds || hour.time > horizon ||
-        !isPercentage(hour.precipitationProbability) || precipitation === null) return [];
+      !isPercentage(hour.precipitationProbability) || precipitation === null) return [];
     return [{ time: hour.time, precipitationProbability: hour.precipitationProbability, precipitation }];
   }).sort((a, b) => a.time - b.time);
   if (!hours.length) return unavailableForecast(errorCode || 'FORECAST_INVALID_OR_STALE');

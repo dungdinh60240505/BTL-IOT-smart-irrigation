@@ -34,6 +34,9 @@ function createWeatherService({
   const cache = new Map();
   const inFlight = new Map();
 
+  //validate toạ độ, trả về kqua từ cache (nếu còn hạn), 
+  //gộp các request trùng toạ độ, 
+  // fetchAndNormalize() trả về dữ liệu forecast
   function get24HourForecast(deviceConfig) {
     let coordinates;
     try {
@@ -69,6 +72,7 @@ function createWeatherService({
     return request;
   }
 
+  // requestPayload(), giới hạn timeout (5s), chuẩn hoá lỗi, chuẩn hoá dữ liệu normalizeForecast()
   async function fetchAndNormalize(latitude, longitude) {
     const controller = new AbortController();
     let timeout;
@@ -111,6 +115,7 @@ function createWeatherService({
     });
   }
 
+  // GET Open-Meteo API
   async function requestPayload(latitude, longitude, signal) {
     const response = await fetchImpl(buildForecastUrl(latitude, longitude), {
       signal,
@@ -154,6 +159,7 @@ function createWeatherService({
   };
 }
 
+//tạo URL get API Open-Meteo từ timezone, timeformat, hourly, forecast_hours
 function buildForecastUrl(latitude, longitude) {
   const url = new URL(OPEN_METEO_URL);
   url.searchParams.set('latitude', String(latitude));
@@ -166,7 +172,7 @@ function buildForecastUrl(latitude, longitude) {
   url.searchParams.set('forecast_hours', String(REQUEST_HOURS));
   return url.toString();
 }
-
+//làm tròn latitude/longtitude 6 chữ số thập phân, tạo cacheKey
 function normalizeCoordinates(deviceConfig) {
   if (!deviceConfig || typeof deviceConfig !== 'object') {
     throw new WeatherServiceError(
@@ -187,6 +193,7 @@ function normalizeCoordinates(deviceConfig) {
   };
 }
 
+// ép kiểu, kiểm tra toạ độ trong khoảng vĩ độ (-90 90), kinh độ (-180 180)
 function parseCoordinate(value, field, min, max) {
   if (value === '' || value === null || value === undefined) {
     throw new WeatherServiceError(
@@ -204,6 +211,7 @@ function parseCoordinate(value, field, min, max) {
   return number;
 }
 
+//tính lượng mưa, xác suất mưa trong các giờ tới và gắn vào mảng, đóng băng kết quả
 function normalizeForecast(payload, { latitude, longitude, nowMs }) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw invalidData('Open-Meteo thieu payload du bao');
@@ -282,6 +290,7 @@ function normalizeForecast(payload, { latitude, longitude, nowMs }) {
   });
 }
 
+//các hàm chuẩn hoá khác
 function finiteNumberOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }

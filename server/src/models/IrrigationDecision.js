@@ -29,6 +29,8 @@ const irrigationDecisionSchema = new Schema(
     reasonMessage: { type: String, required: true, trim: true },
     decidedAt: { type: Date, default: Date.now, required: true, index: true },
     reevaluateAt: { type: Date, default: null, index: true },
+
+    //command
     commandStatus: {
       type: String,
       enum: ['NOT_REQUIRED', 'PENDING', 'SENT', 'ACKNOWLEDGED', 'FAILED'],
