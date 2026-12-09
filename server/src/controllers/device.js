@@ -8,6 +8,7 @@ const {
 } = require('../services/attributeConfig');
 const { sendDeviceCommand } = require('../mqtt');
 const { checkWaterLevelForPump } = require('../services/watering');
+const { cancelAiPumpStop } = require('../services/aiPumpTimer');
 const {
 	pauseSmartIrrigationForManualStop,
 	registerManualWaterCommand,
@@ -192,6 +193,7 @@ async function sendCommand(req, res) {
 			code: 'COMMAND_PENDING',
 		});
 	}
+	if (action === 'WATER') cancelAiPumpStop(device._id);
 	if (action === 'WATER' && state === 'ON') {
 		const check = await checkWaterLevelForPump(device._id);
 		if (!check.allowed) {

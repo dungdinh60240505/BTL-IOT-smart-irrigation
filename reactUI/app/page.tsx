@@ -23,6 +23,7 @@ import {
   CheckCheck,
   Droplets,
   LayoutDashboard,
+  Box,
   LogIn,
   LogOut,
   Menu,
@@ -78,6 +79,7 @@ import {
   type StationLayout,
 } from '@/components/dashboard/greenhouse-3d-types'
 import WeatherIrrigation from '@/components/dashboard/weather-irrigation'
+import DigitalTwin from '@/components/digital-twin/digital-twin'
 
 const Greenhouse3D = dynamic(
   () => import('@/components/dashboard/greenhouse-3d'),
@@ -198,10 +200,11 @@ const NOTIFICATION_LABELS: Record<NotificationItem['type'], string> = {
   PUMP_COMMAND_FAULT: 'Lỗi điều khiển máy bơm (FAULT)',
 }
 
-type View = 'dashboard' | 'assets' | 'sensors' | 'telemetry' | 'history' | 'users' | 'profile' | 'settings'
+type View = 'dashboard' | 'twin' | 'assets' | 'sensors' | 'telemetry' | 'history' | 'users' | 'profile' | 'settings'
 
 const nav = [
   { id: 'dashboard' as View, label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'twin' as View, label: 'Digital Twin', icon: Box },
   { id: 'assets' as View, label: 'Quản lý khu vườn', icon: Sprout },
   { id: 'sensors' as View, label: 'Quản lý thiết bị', icon: Cpu },
   { id: 'telemetry' as View, label: 'Lịch sử nhận dữ liệu', icon: Radio },
@@ -4117,6 +4120,21 @@ export default function Page() {
                   onRowClick={(data, title) => setDetailModalData({ data, title, kind: 'history' })}
                 />
               </div>
+            </>
+          )}
+
+          {view === 'twin' && (
+            <>
+              <SectionHeading eyebrow="Giám sát thời gian thực" title="Digital Twin nhà kính" />
+              <DigitalTwin
+                assets={assets}
+                devices={devices}
+                telemetryByDevice={telemetryByDevice}
+                pumpStatesByDevice={pumpStatesByDevice}
+                onTogglePump={(assetId, next) => {
+                  void handleTogglePump(next, assetId)
+                }}
+              />
             </>
           )}
 
